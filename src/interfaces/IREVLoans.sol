@@ -19,12 +19,14 @@ interface IREVLoans {
     /// @param beneficiary The address credited for the fee payment on retry.
     /// @param metadataProjectId The project ID encoded in the payment metadata on retry.
     /// @param amount The amount held.
+    /// @param caller The address that triggered the fee hold.
     event HoldFee(
         uint256 indexed projectId,
         address indexed token,
         address indexed beneficiary,
         uint256 metadataProjectId,
-        uint256 amount
+        uint256 amount,
+        address caller
     );
 
     /// @notice Emitted when a loan is created by borrowing from a revnet.

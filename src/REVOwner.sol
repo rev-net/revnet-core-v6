@@ -659,9 +659,8 @@ contract REVOwner is
                 // Measure the actual ERC-20 tokens received so fee-on-transfer tokens cannot over-credit `heldFeeOf`
                 // or draw down balances held for other fees.
                 uint256 balanceBefore = IERC20(token).balanceOf(address(this));
-                IERC20(token).safeTransferFrom({
-                    from: msg.sender, to: address(this), value: context.forwardedAmount.value
-                });
+                IERC20(token)
+                    .safeTransferFrom({from: msg.sender, to: address(this), value: context.forwardedAmount.value});
                 uint256 balanceAfter = IERC20(token).balanceOf(address(this));
                 received = balanceAfter > balanceBefore ? balanceAfter - balanceBefore : 0;
             }
@@ -685,10 +684,15 @@ contract REVOwner is
         }
         if (address(feeTerminal) == address(0)) revert REVOwner_NoFeeTerminal({token: token});
 
+        // Snapshot balance before the fee pay so any partial-fill refund (e.g. from JBRouterTerminal) is also held.
+        uint256 feeBalanceBefore =
+            token == JBConstants.NATIVE_TOKEN ? address(this).balance : IERC20(token).balanceOf(address(this));
+
         // Determine how much to pay in `msg.value` (in the native currency).
         uint256 payValue = _beforeTransferTo({to: address(feeTerminal), token: token, amount: received});
 
         // Pay the fee.
+        uint256 unspent;
         try feeTerminal.pay{value: payValue}({
             projectId: FEE_REVNET_ID,
             token: token,
@@ -699,17 +703,24 @@ contract REVOwner is
             metadata: bytes(abi.encodePacked(context.projectId))
         }) {
             _afterTransferTo({to: address(feeTerminal), token: token});
+            uint256 feeBalanceAfter =
+                token == JBConstants.NATIVE_TOKEN ? address(this).balance : IERC20(token).balanceOf(address(this));
+            uint256 spent = feeBalanceBefore > feeBalanceAfter ? feeBalanceBefore - feeBalanceAfter : 0;
+            if (spent < received) unspent = received - spent;
         } catch (bytes memory) {
             // Clear any remaining allowance granted to the fee terminal.
             _afterTransferTo({to: address(feeTerminal), token: token});
+            unspent = received;
+        }
 
+        if (unspent != 0) {
             // The fee stays here for the fee revnet until a retry succeeds. Returning it to the revnet would let the
             // gas a holder picks decide whether the fee is paid.
-            heldFeeOf[context.projectId][token][context.holder] += received;
-            totalHeldFeeOf[token] += received;
+            heldFeeOf[context.projectId][token][context.holder] += unspent;
+            totalHeldFeeOf[token] += unspent;
 
             emit HoldFee({
-                revnetId: context.projectId, token: token, holder: context.holder, amount: received, caller: msg.sender
+                revnetId: context.projectId, token: token, holder: context.holder, amount: unspent, caller: msg.sender
             });
         }
     }
@@ -729,6 +740,8 @@ contract REVOwner is
         IJBTerminal feeTerminal = DIRECTORY.primaryTerminalOf({projectId: FEE_REVNET_ID, token: token});
         if (address(feeTerminal) == address(0)) revert REVOwner_NoFeeTerminal({token: token});
 
+        uint256 balanceBefore =
+            token == JBConstants.NATIVE_TOKEN ? address(this).balance : IERC20(token).balanceOf(address(this));
         uint256 payValue = _beforeTransferTo({to: address(feeTerminal), token: token, amount: amount});
 
         feeTerminal.pay{value: payValue}({
@@ -743,7 +756,20 @@ contract REVOwner is
 
         _afterTransferTo({to: address(feeTerminal), token: token});
 
-        emit ProcessHeldFee({revnetId: revnetId, token: token, holder: holder, amount: amount, caller: _msgSender()});
+        // Re-hold any unspent residue (for example, a partial-fill refund from JBRouterTerminal) so it stays tracked
+        // and protected from `burnHeldTokensOf`. Revert if nothing was spent at all.
+        uint256 balanceAfter =
+            token == JBConstants.NATIVE_TOKEN ? address(this).balance : IERC20(token).balanceOf(address(this));
+        uint256 spent = balanceBefore > balanceAfter ? balanceBefore - balanceAfter : 0;
+        if (spent == 0) revert REVOwner_NoHeldFee({revnetId: revnetId, token: token, holder: holder});
+        if (spent < amount) {
+            uint256 unspent = amount - spent;
+            heldFeeOf[revnetId][token][holder] += unspent;
+            totalHeldFeeOf[token] += unspent;
+            emit HoldFee({revnetId: revnetId, token: token, holder: holder, amount: unspent, caller: _msgSender()});
+        }
+
+        emit ProcessHeldFee({revnetId: revnetId, token: token, holder: holder, amount: spent, caller: _msgSender()});
     }
 
     /// @notice Bind every piece of revnet-scoped state managed by this contract in a single deployer call. Stores

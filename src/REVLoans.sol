@@ -1074,6 +1074,7 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
         IJBTerminal terminal = DIRECTORY.primaryTerminalOf({projectId: projectId, token: token});
         if (address(terminal) == address(0)) revert REVLoans_HeldFeeStillFailing();
 
+        uint256 balanceBefore = _balanceOf(token);
         uint256 payValue = _beforeTransferTo({to: address(terminal), token: token, amount: amount});
 
         terminal.pay{value: payValue}({
@@ -1087,6 +1088,24 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
         });
 
         _afterTransferTo({to: address(terminal), token: token});
+
+        // Re-hold any unspent residue (for example, a partial-fill refund from JBRouterTerminal) so it is never
+        // stranded untracked. Revert if nothing was consumed at all.
+        uint256 balanceAfter = _balanceOf(token);
+        uint256 spent = balanceBefore > balanceAfter ? balanceBefore - balanceAfter : 0;
+        if (spent == 0) revert REVLoans_HeldFeeStillFailing();
+        if (spent < amount) {
+            uint256 unspent = amount - spent;
+            _heldFeeOf[heldFeeId] += unspent;
+            emit HoldFee({
+                projectId: projectId,
+                token: token,
+                beneficiary: beneficiary,
+                metadataProjectId: metadataProjectId,
+                amount: unspent,
+                caller: _msgSender()
+            });
+        }
     }
 
     /// @notice Set the address of the resolver used to retrieve the tokenURI of loans.
@@ -1786,34 +1805,37 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
     )
         internal
     {
-        if (_tryPayFee({
-                terminal: terminal,
-                projectId: projectId,
-                token: token,
-                amount: amount,
-                beneficiary: beneficiary,
-                metadataProjectId: metadataProjectId
-            })) return;
+        uint256 unspent = _tryPayFee({
+            terminal: terminal,
+            projectId: projectId,
+            token: token,
+            amount: amount,
+            beneficiary: beneficiary,
+            metadataProjectId: metadataProjectId
+        });
+        if (unspent == 0) return;
 
-        _heldFeeOf[keccak256(abi.encode(projectId, token, beneficiary, metadataProjectId))] += amount;
+        _heldFeeOf[keccak256(abi.encode(projectId, token, beneficiary, metadataProjectId))] += unspent;
 
         emit HoldFee({
             projectId: projectId,
             token: token,
             beneficiary: beneficiary,
             metadataProjectId: metadataProjectId,
-            amount: amount
+            amount: unspent,
+            caller: _msgSender()
         });
     }
 
-    /// @notice Attempt to pay a fee to a terminal. On failure, cleans up the ERC-20 allowance and returns false.
+    /// @notice Attempt to pay a fee to a terminal. Returns any unspent portion (full `amount` on revert, or any
+    /// partial-fill refund returned to this contract).
     /// @param terminal The terminal to pay the fee to.
     /// @param projectId The project to pay the fee to.
     /// @param token The token to pay the fee with.
     /// @param amount The fee amount.
     /// @param beneficiary The address to credit for the fee payment.
     /// @param metadataProjectId The project ID to encode in the payment metadata.
-    /// @return success Whether the fee was successfully paid.
+    /// @return unspent The unspent portion of `amount` that must be held for retry (zero when fully consumed).
     function _tryPayFee(
         IJBTerminal terminal,
         uint256 projectId,
@@ -1823,8 +1845,9 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
         uint256 metadataProjectId
     )
         internal
-        returns (bool success)
+        returns (uint256 unspent)
     {
+        uint256 balanceBefore = _balanceOf(token);
         uint256 payValue = _beforeTransferTo({to: address(terminal), token: token, amount: amount});
 
         try terminal.pay{value: payValue}({
@@ -1836,12 +1859,15 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
             memo: "",
             metadata: bytes(abi.encodePacked(metadataProjectId))
         }) {
-            success = true;
             _afterTransferTo({to: address(terminal), token: token});
+            uint256 balanceAfter = _balanceOf(token);
+            uint256 spent = balanceBefore > balanceAfter ? balanceBefore - balanceAfter : 0;
+            unspent = spent < amount ? amount - spent : 0;
         } catch (bytes memory) {
             if (token != JBConstants.NATIVE_TOKEN) {
                 IERC20(token).safeDecreaseAllowance({spender: address(terminal), requestedDecrease: amount});
             }
+            unspent = amount;
         }
     }
 
