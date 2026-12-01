@@ -85,7 +85,12 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
 
     /// @notice Thrown when the recalculated borrow amount for remaining collateral exceeds the loan's amount.
     error REVLoans_NewBorrowAmountGreaterThanLoanAmount(uint256 newBorrowAmount, uint256 loanAmount);
+
+    /// @notice Thrown when a held fee cannot be retried because its destination project has no primary terminal for
+    /// the token.
     error REVLoans_HeldFeeStillFailing();
+
+    /// @notice Thrown when attempting to retry a held fee that has no held balance.
     error REVLoans_NoHeldFee();
 
     /// @notice Thrown when native value is sent for a loan source token that is not the native token.
@@ -1057,6 +1062,7 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
     )
         external
         override
+        nonReentrantLoanAction
     {
         bytes32 heldFeeId = keccak256(abi.encode(projectId, token, beneficiary, metadataProjectId));
         uint256 amount = _heldFeeOf[heldFeeId];
@@ -1066,16 +1072,21 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
         // Both REV fees and source fees are plain payments to a project, so its current primary terminal for the token
         // is the right place to retry.
         IJBTerminal terminal = DIRECTORY.primaryTerminalOf({projectId: projectId, token: token});
+        if (address(terminal) == address(0)) revert REVLoans_HeldFeeStillFailing();
 
-        // With no terminal the pay cannot succeed, so a missing one fails the retry like any other failure.
-        if (!_tryPayFee({
-                terminal: terminal,
-                projectId: projectId,
-                token: token,
-                amount: amount,
-                beneficiary: beneficiary,
-                metadataProjectId: metadataProjectId
-            })) revert REVLoans_HeldFeeStillFailing();
+        uint256 payValue = _beforeTransferTo({to: address(terminal), token: token, amount: amount});
+
+        terminal.pay{value: payValue}({
+            projectId: projectId,
+            token: token,
+            amount: amount,
+            beneficiary: beneficiary,
+            minReturnedTokens: 0,
+            memo: "",
+            metadata: bytes(abi.encodePacked(metadataProjectId))
+        });
+
+        _afterTransferTo({to: address(terminal), token: token});
     }
 
     /// @notice Set the address of the resolver used to retrieve the tokenURI of loans.

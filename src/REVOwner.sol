@@ -10,6 +10,8 @@ import {IJBPermissions} from "@bananapus/core-v6/src/interfaces/IJBPermissions.s
 import {IJBProjects} from "@bananapus/core-v6/src/interfaces/IJBProjects.sol";
 import {IJBRulesetDataHook} from "@bananapus/core-v6/src/interfaces/IJBRulesetDataHook.sol";
 import {IJBTerminal} from "@bananapus/core-v6/src/interfaces/IJBTerminal.sol";
+import {IJBToken} from "@bananapus/core-v6/src/interfaces/IJBToken.sol";
+import {IJBTokens} from "@bananapus/core-v6/src/interfaces/IJBTokens.sol";
 import {JBCashOuts} from "@bananapus/core-v6/src/libraries/JBCashOuts.sol";
 import {JBConstants} from "@bananapus/core-v6/src/libraries/JBConstants.sol";
 import {JBFees} from "@bananapus/core-v6/src/libraries/JBFees.sol";
@@ -30,6 +32,7 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {IERC721} from "@openzeppelin/contracts/token/ERC721/IERC721.sol";
 import {IERC721Receiver} from "@openzeppelin/contracts/token/ERC721/IERC721Receiver.sol";
+import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 import {IERC165} from "@openzeppelin/contracts/utils/introspection/IERC165.sol";
 import {mulDiv} from "@prb/math/src/Common.sol";
 
@@ -50,6 +53,7 @@ import {REVOwnerRevnetInit} from "./structs/REVOwnerRevnetInit.sol";
 /// is constructor-pinned so operator and permissionless runtime calls can be relayed through ERC-2771.
 contract REVOwner is
     ERC2771Context,
+    ReentrancyGuardTransient,
     IREVOwner,
     IJBRulesetDataHook,
     IJBCashOutHook,
@@ -66,6 +70,9 @@ contract REVOwner is
     /// @notice Thrown when initializing a revnet whose deployer binding has already been set.
     error REVOwner_AlreadyInitialized(address deployer);
 
+    /// @notice Thrown when `afterCashOutRecordedWith` is called by an address that is not a terminal of the project.
+    error REVOwner_CallerNotTerminal(uint256 projectId, address caller);
+
     /// @notice Thrown when cashing out before the revnet's cash-out delay has elapsed.
     error REVOwner_CashOutDelayNotFinished(uint256 cashOutDelay, uint256 blockTimestamp);
 
@@ -74,7 +81,11 @@ contract REVOwner is
 
     /// @notice Thrown when the native value sent does not match the forwarded fee amount being processed.
     error REVOwner_NativeFeeValueMismatch(uint256 expected, uint256 actual);
+
+    /// @notice Thrown when the fee revnet has no primary terminal configured for the fee token.
     error REVOwner_NoFeeTerminal(address token);
+
+    /// @notice Thrown when attempting to retry a held cash-out fee that has no held balance.
     error REVOwner_NoHeldFee(uint256 revnetId, address token, address holder);
 
     /// @notice Thrown when there are no tokens left to auto-issue for the given stage and beneficiary.
@@ -142,6 +153,11 @@ contract REVOwner is
     mapping(uint256 revnetId => mapping(address token => mapping(address holder => uint256 amount)))
         public
         override heldFeeOf;
+
+    /// @notice The total amount of each token currently held across all held cash-out fees.
+    /// @dev Tracked so `burnHeldTokensOf` never burns ERC-20 project tokens held as cash-out fees.
+    /// @custom:param token The token to look up.
+    mapping(address token => uint256 amount) public override totalHeldFeeOf;
 
     /// @notice The amount of project tokens to auto-issue at a given stage to a given beneficiary.
     /// @custom:param revnetId The ID of the revnet to look up.
@@ -616,63 +632,84 @@ contract REVOwner is
 
     /// @notice Process the fee from a cash-out.
     /// @param context Cash out context passed in by the terminal.
-    function afterCashOutRecordedWith(JBAfterCashOutRecordedContext calldata context) external payable override {
-        // No caller validation needed — this hook only pays fees to the fee project using funds forwarded by the
-        // caller. A non-terminal caller would donate their own funds as fees. There's nothing to exploit.
+    function afterCashOutRecordedWith(JBAfterCashOutRecordedContext calldata context)
+        external
+        payable
+        override
+        nonReentrant
+    {
+        // Only a registered terminal of the cash-out project may invoke this callback.
+        if (!DIRECTORY.isTerminalOf({projectId: context.projectId, terminal: IJBTerminal(msg.sender)})) {
+            revert REVOwner_CallerNotTerminal({projectId: context.projectId, caller: msg.sender});
+        }
 
-        if (context.forwardedAmount.token == JBConstants.NATIVE_TOKEN) {
-            // Native fee processing must be value-balanced by the current call. Otherwise a non-terminal caller could
-            // spend ETH that was forcibly sent or accidentally stranded in this hook.
+        address token = context.forwardedAmount.token;
+        uint256 received;
+        if (token == JBConstants.NATIVE_TOKEN) {
+            // Native fee processing must be value-balanced by the current call. Otherwise a caller could spend ETH
+            // that was forcibly sent or accidentally stranded in this hook.
             if (msg.value != context.forwardedAmount.value) {
                 revert REVOwner_NativeFeeValueMismatch({expected: context.forwardedAmount.value, actual: msg.value});
             }
+            received = msg.value;
         } else {
             if (msg.value != 0) revert REVOwner_NativeFeeValueMismatch({expected: 0, actual: msg.value});
 
-            // If there's sufficient approval, transfer normally.
-            IERC20(context.forwardedAmount.token)
-                .safeTransferFrom({from: msg.sender, to: address(this), value: context.forwardedAmount.value});
+            if (context.forwardedAmount.value != 0) {
+                // Measure the actual ERC-20 tokens received so fee-on-transfer tokens cannot over-credit `heldFeeOf`
+                // or draw down balances held for other fees.
+                uint256 balanceBefore = IERC20(token).balanceOf(address(this));
+                IERC20(token).safeTransferFrom({
+                    from: msg.sender, to: address(this), value: context.forwardedAmount.value
+                });
+                uint256 balanceAfter = IERC20(token).balanceOf(address(this));
+                received = balanceAfter > balanceBefore ? balanceAfter - balanceBefore : 0;
+            }
         }
+        if (received == 0) return;
 
-        // Parse the metadata forwarded from the data hook to get the fee terminal.
-        // See `beforeCashOutRecordedWith(…)`.
-        (IJBTerminal feeTerminal) = abi.decode(context.hookMetadata, (IJBTerminal));
+        // Resolve the fee terminal safely: accept the terminal forwarded from `beforeCashOutRecordedWith` only if it
+        // is a registered terminal of `FEE_REVNET_ID`, otherwise fall back to the fee revnet's primary terminal.
+        IJBTerminal feeTerminal;
+        if (context.hookMetadata.length == 32) {
+            IJBTerminal candidate = abi.decode(context.hookMetadata, (IJBTerminal));
+            if (
+                address(candidate) != address(0)
+                    && DIRECTORY.isTerminalOf({projectId: FEE_REVNET_ID, terminal: candidate})
+            ) {
+                feeTerminal = candidate;
+            }
+        }
+        if (address(feeTerminal) == address(0)) {
+            feeTerminal = DIRECTORY.primaryTerminalOf({projectId: FEE_REVNET_ID, token: token});
+        }
+        if (address(feeTerminal) == address(0)) revert REVOwner_NoFeeTerminal({token: token});
 
         // Determine how much to pay in `msg.value` (in the native currency).
-        uint256 payValue = _beforeTransferTo({
-            to: address(feeTerminal), token: context.forwardedAmount.token, amount: context.forwardedAmount.value
-        });
+        uint256 payValue = _beforeTransferTo({to: address(feeTerminal), token: token, amount: received});
 
         // Pay the fee.
         try feeTerminal.pay{value: payValue}({
             projectId: FEE_REVNET_ID,
-            token: context.forwardedAmount.token,
-            amount: context.forwardedAmount.value,
+            token: token,
+            amount: received,
             beneficiary: context.holder,
             minReturnedTokens: 0,
             memo: "",
             metadata: bytes(abi.encodePacked(context.projectId))
         }) {
-            _afterTransferTo({to: address(feeTerminal), token: context.forwardedAmount.token});
+            _afterTransferTo({to: address(feeTerminal), token: token});
         } catch (bytes memory) {
-            // Decrease the allowance for the fee terminal if the token is not the native token.
-            if (context.forwardedAmount.token != JBConstants.NATIVE_TOKEN) {
-                IERC20(context.forwardedAmount.token)
-                    .safeDecreaseAllowance({
-                    spender: address(feeTerminal), requestedDecrease: context.forwardedAmount.value
-                });
-            }
+            // Clear any remaining allowance granted to the fee terminal.
+            _afterTransferTo({to: address(feeTerminal), token: token});
 
             // The fee stays here for the fee revnet until a retry succeeds. Returning it to the revnet would let the
             // gas a holder picks decide whether the fee is paid.
-            heldFeeOf[context.projectId][context.forwardedAmount.token][context.holder] += context.forwardedAmount.value;
+            heldFeeOf[context.projectId][token][context.holder] += received;
+            totalHeldFeeOf[token] += received;
 
             emit HoldFee({
-                revnetId: context.projectId,
-                token: context.forwardedAmount.token,
-                holder: context.holder,
-                amount: context.forwardedAmount.value,
-                caller: msg.sender
+                revnetId: context.projectId, token: token, holder: context.holder, amount: received, caller: msg.sender
             });
         }
     }
@@ -683,10 +720,11 @@ contract REVOwner is
     /// @param revnetId The ID of the revnet the fee came from.
     /// @param token The token the fee is held in.
     /// @param holder The holder whose cash out paid the fee.
-    function processHeldFeeOf(uint256 revnetId, address token, address holder) external override {
+    function processHeldFeeOf(uint256 revnetId, address token, address holder) external override nonReentrant {
         uint256 amount = heldFeeOf[revnetId][token][holder];
         if (amount == 0) revert REVOwner_NoHeldFee({revnetId: revnetId, token: token, holder: holder});
         delete heldFeeOf[revnetId][token][holder];
+        totalHeldFeeOf[token] -= amount;
 
         IJBTerminal feeTerminal = DIRECTORY.primaryTerminalOf({projectId: FEE_REVNET_ID, token: token});
         if (address(feeTerminal) == address(0)) revert REVOwner_NoFeeTerminal({token: token});
@@ -861,26 +899,38 @@ contract REVOwner is
         });
     }
 
-    /// @notice Burn any of a revnet's project tokens that have accumulated on this contract.
+    /// @notice Burn any of a revnet's project tokens that have accumulated on this contract, excluding ERC-20 tokens
+    /// currently held as cash-out fees.
     /// @dev Tokens accrue here from reserved-token distributions when splits don't sum to 100% (the JBController
-    /// mints the leftover to the project owner — which is this contract).
+    /// mints the leftover to the project owner, which is this contract).
     /// @param revnetId The ID of the revnet to burn tokens for.
-    function burnHeldTokensOf(uint256 revnetId) external override {
-        // Ask the controller's token registry for this contract's combined credit + ERC-20 balance for the revnet.
-        // This is the residue from reserved-token distributions where the splits don't sum to 100% — the
-        // controller mints the leftover to the project owner, which is this contract.
-        uint256 balance = CONTROLLER.TOKENS().totalBalanceOf({holder: address(this), projectId: revnetId});
+    function burnHeldTokensOf(uint256 revnetId) external override nonReentrant {
+        IJBTokens tokens = CONTROLLER.TOKENS();
 
-        // If there's nothing held, fail early — burning zero would silently no-op and waste the caller's gas.
-        if (balance == 0) revert REVOwner_NothingToBurn({revnetId: revnetId, holder: address(this)});
+        // Credits are internal balances and cannot collide with held ERC-20 cash-out fees.
+        uint256 credits = tokens.creditBalanceOf({holder: address(this), projectId: revnetId});
+        IJBToken token = tokens.tokenOf(revnetId);
 
-        // Burn the full held balance through the controller. The controller drains credits first, then any
-        // ERC-20 supply on this contract, so a single call always clears the residue regardless of how it accrued.
-        CONTROLLER.burnTokensOf({holder: address(this), projectId: revnetId, tokenCount: balance, memo: ""});
+        // Exclude ERC-20 tokens currently held as cash-out fees so burning residue cannot destroy held fees.
+        uint256 burnableErc20;
+        if (address(token) != address(0)) {
+            uint256 balance = IERC20(address(token)).balanceOf(address(this));
+            uint256 held = totalHeldFeeOf[address(token)];
+            burnableErc20 = balance > held ? balance - held : 0;
+        }
+
+        uint256 burnable = credits + burnableErc20;
+
+        // If there's nothing burnable, fail early.
+        if (burnable == 0) revert REVOwner_NothingToBurn({revnetId: revnetId, holder: address(this)});
+
+        // Burn only the non-fee balance through the controller. The controller drains credits first, then up to
+        // `burnableErc20` of ERC-20 tokens, leaving `totalHeldFeeOf[token]` intact.
+        CONTROLLER.burnTokensOf({holder: address(this), projectId: revnetId, tokenCount: burnable, memo: ""});
 
         // Record the burn for off-chain accounting. Relayed calls attribute `caller` to the signer, and this
         // entrypoint remains intentionally permissionless.
-        emit BurnHeldTokens({revnetId: revnetId, count: balance, caller: _msgSender()});
+        emit BurnHeldTokens({revnetId: revnetId, count: burnable, caller: _msgSender()});
     }
 
     /// @notice Change a revnet's operator.

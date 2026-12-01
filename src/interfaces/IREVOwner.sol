@@ -128,6 +128,11 @@ interface IREVOwner {
     /// @return The amount held.
     function heldFeeOf(uint256 revnetId, address token, address holder) external view returns (uint256);
 
+    /// @notice The total amount of a token currently held across all held cash-out fees.
+    /// @param token The token to look up.
+    /// @return The total held fee amount for `token`.
+    function totalHeldFeeOf(address token) external view returns (uint256);
+
     /// @notice Auto-mint a revnet's tokens from a stage for a beneficiary.
     /// @dev Permissionless once the stage has started.
     /// @param revnetId The ID of the revnet to auto-mint tokens for.
