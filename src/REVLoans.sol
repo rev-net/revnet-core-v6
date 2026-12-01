@@ -88,10 +88,10 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
 
     /// @notice Thrown when a held fee cannot be retried because its destination project has no primary terminal for
     /// the token.
-    error REVLoans_HeldFeeStillFailing();
+    error REVLoans_HeldFeeStillFailing(bytes32 heldFeeId, uint256 amount);
 
     /// @notice Thrown when attempting to retry a held fee that has no held balance.
-    error REVLoans_NoHeldFee();
+    error REVLoans_NoHeldFee(bytes32 heldFeeId);
 
     /// @notice Thrown when native value is sent for a loan source token that is not the native token.
     error REVLoans_NoMsgValueAllowed(uint256 msgValue, address token);
@@ -222,10 +222,9 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
     /// @notice Fees a fee terminal could not take at the time, held here until a retry succeeds.
     /// @dev Keyed by `keccak256(abi.encode(projectId, token, beneficiary, metadataProjectId))`, the arguments of
     /// `processHeldFeeOf`. Anyone can retry. A failed fee is never handed to the borrower, so the gas a borrower
-    /// picks cannot waive it. Internal to stay under the bytecode size limit: `HoldFee` events are the index, and an
-    /// `eth_call` of `processHeldFeeOf` tells whether an entry is still held.
+    /// picks cannot waive it.
     /// @custom:param heldFeeId The hash of the held fee's routing arguments, as emitted in `HoldFee`.
-    mapping(bytes32 heldFeeId => uint256 amount) internal _heldFeeOf;
+    mapping(bytes32 heldFeeId => uint256 amount) public override heldFeeOf;
 
     /// @notice The loan state for each loan ID.
     /// @custom:param loanId The ID of the loan.
@@ -1065,14 +1064,16 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
         nonReentrantLoanAction
     {
         bytes32 heldFeeId = keccak256(abi.encode(projectId, token, beneficiary, metadataProjectId));
-        uint256 amount = _heldFeeOf[heldFeeId];
-        if (amount == 0) revert REVLoans_NoHeldFee();
-        delete _heldFeeOf[heldFeeId];
+        uint256 amount = heldFeeOf[heldFeeId];
+        if (amount == 0) revert REVLoans_NoHeldFee({heldFeeId: heldFeeId});
+        delete heldFeeOf[heldFeeId];
 
         // Both REV fees and source fees are plain payments to a project, so its current primary terminal for the token
         // is the right place to retry.
         IJBTerminal terminal = DIRECTORY.primaryTerminalOf({projectId: projectId, token: token});
-        if (address(terminal) == address(0)) revert REVLoans_HeldFeeStillFailing();
+        if (address(terminal) == address(0)) {
+            revert REVLoans_HeldFeeStillFailing({heldFeeId: heldFeeId, amount: amount});
+        }
 
         uint256 balanceBefore = _balanceOf(token);
         uint256 payValue = _beforeTransferTo({to: address(terminal), token: token, amount: amount});
@@ -1093,10 +1094,10 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
         // stranded untracked. Revert if nothing was consumed at all.
         uint256 balanceAfter = _balanceOf(token);
         uint256 spent = balanceBefore > balanceAfter ? balanceBefore - balanceAfter : 0;
-        if (spent == 0) revert REVLoans_HeldFeeStillFailing();
+        if (spent == 0) revert REVLoans_HeldFeeStillFailing({heldFeeId: heldFeeId, amount: amount});
         if (spent < amount) {
             uint256 unspent = amount - spent;
-            _heldFeeOf[heldFeeId] += unspent;
+            heldFeeOf[heldFeeId] += unspent;
             emit HoldFee({
                 projectId: projectId,
                 token: token,
@@ -1106,6 +1107,15 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
                 caller: _msgSender()
             });
         }
+
+        emit ProcessHeldFee({
+            projectId: projectId,
+            token: token,
+            beneficiary: beneficiary,
+            metadataProjectId: metadataProjectId,
+            amount: spent,
+            caller: _msgSender()
+        });
     }
 
     /// @notice Set the address of the resolver used to retrieve the tokenURI of loans.
@@ -1815,7 +1825,7 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
         });
         if (unspent == 0) return;
 
-        _heldFeeOf[keccak256(abi.encode(projectId, token, beneficiary, metadataProjectId))] += unspent;
+        heldFeeOf[keccak256(abi.encode(projectId, token, beneficiary, metadataProjectId))] += unspent;
 
         emit HoldFee({
             projectId: projectId,
