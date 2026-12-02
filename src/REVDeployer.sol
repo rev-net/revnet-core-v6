@@ -13,6 +13,7 @@ import {IJBPermissioned} from "@bananapus/core-v6/src/interfaces/IJBPermissioned
 import {IJBPermissions} from "@bananapus/core-v6/src/interfaces/IJBPermissions.sol";
 import {IJBProjects} from "@bananapus/core-v6/src/interfaces/IJBProjects.sol";
 import {IJBRulesetApprovalHook} from "@bananapus/core-v6/src/interfaces/IJBRulesetApprovalHook.sol";
+import {IJBRulesetDataHook} from "@bananapus/core-v6/src/interfaces/IJBRulesetDataHook.sol";
 import {IJBTerminal} from "@bananapus/core-v6/src/interfaces/IJBTerminal.sol";
 import {JBConstants} from "@bananapus/core-v6/src/libraries/JBConstants.sol";
 import {JBPayerTrackerLib} from "@bananapus/core-v6/src/libraries/JBPayerTrackerLib.sol";
@@ -28,12 +29,14 @@ import {JBSplitGroup} from "@bananapus/core-v6/src/structs/JBSplitGroup.sol";
 import {JBTerminalConfig} from "@bananapus/core-v6/src/structs/JBTerminalConfig.sol";
 import {JBOwnable} from "@bananapus/ownable-v6/src/JBOwnable.sol";
 import {JBPermissionIds} from "@bananapus/permission-ids-v6/src/JBPermissionIds.sol";
+import {IJBRouterTerminalRegistry} from "@bananapus/router-terminal-v6/src/interfaces/IJBRouterTerminalRegistry.sol";
 import {IJBSuckerRegistry} from "@bananapus/suckers-v6/src/interfaces/IJBSuckerRegistry.sol";
 import {CTPublisher} from "@croptop/core-v6/src/CTPublisher.sol";
 import {CTAllowedPost} from "@croptop/core-v6/src/structs/CTAllowedPost.sol";
 import {ERC2771Context} from "@openzeppelin/contracts/metatx/ERC2771Context.sol";
 import {IERC721} from "@openzeppelin/contracts/token/ERC721/IERC721.sol";
 import {IERC721Receiver} from "@openzeppelin/contracts/token/ERC721/IERC721Receiver.sol";
+import {IERC165} from "@openzeppelin/contracts/utils/introspection/IERC165.sol";
 import {mulDiv, sqrt} from "@prb/math/src/Common.sol";
 
 import {IREVDeployer} from "./interfaces/IREVDeployer.sol";
@@ -869,6 +872,10 @@ contract REVDeployer is ERC2771Context, IREVDeployer, IERC721Receiver, IJBPayerT
             }
         }
 
+        // Permanently pin the revnet's resolved buyback hook and router terminal while this deployer still holds the
+        // `JBProjects` NFT so revnets remain immutable even as normal projects stay upgradeable by default.
+        _pinDefaultsFor(revnetId);
+
         // Transfer the JBProjects NFT to REVOwner. REVOwner is the project's authoritative owner.
         IERC721(PROJECTS).safeTransferFrom({from: address(this), to: OWNER, tokenId: revnetId});
 
@@ -1121,5 +1128,36 @@ contract REVDeployer is ERC2771Context, IREVDeployer, IERC721Receiver, IJBPayerT
         cashOutDelay = block.timestamp + CASH_OUT_DELAY;
 
         emit SetCashOutDelay({revnetId: revnetId, cashOutDelay: cashOutDelay, caller: _msgSender()});
+    }
+
+    /// @notice Permanently pins and locks the revnet's resolved buyback hook and router terminal in their respective
+    /// registries while this deployer still owns the `JBProjects` NFT.
+    /// @dev Skips locking if a registry is unset, already locked (for pre-existing projects converted to revnets), or
+    /// currently resolves to `address(0)`. Uses ERC-165 before calling `IJBRouterTerminalRegistry` so non-registry
+    /// terminals are skipped cleanly without `try/catch`.
+    /// @param revnetId The ID of the revnet whose default registry bindings should be pinned.
+    function _pinDefaultsFor(uint256 revnetId) internal {
+        // Pin and lock the resolved buyback hook implementation if configured and not already locked.
+        if (address(BUYBACK_HOOK) != address(0) && !BUYBACK_HOOK.hasLockedHook(revnetId)) {
+            IJBRulesetDataHook buybackHook = BUYBACK_HOOK.hookOf(revnetId);
+            if (address(buybackHook) != address(0)) {
+                BUYBACK_HOOK.lockHookFor({projectId: revnetId, expectedHook: buybackHook});
+            }
+        }
+
+        // Pin and lock the resolved router terminal implementation if configured as a registry and not already locked.
+        if (
+            address(ROUTER_TERMINAL_REGISTRY) != address(0)
+                && IERC165(address(ROUTER_TERMINAL_REGISTRY))
+                    .supportsInterface(type(IJBRouterTerminalRegistry).interfaceId)
+        ) {
+            IJBRouterTerminalRegistry routerRegistry = IJBRouterTerminalRegistry(address(ROUTER_TERMINAL_REGISTRY));
+            if (!routerRegistry.hasLockedTerminal(revnetId)) {
+                IJBTerminal routerTerminal = routerRegistry.terminalOf(revnetId);
+                if (address(routerTerminal) != address(0)) {
+                    routerRegistry.lockTerminalFor({projectId: revnetId, expectedTerminal: routerTerminal});
+                }
+            }
+        }
     }
 }
