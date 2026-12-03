@@ -37,6 +37,7 @@ import {ERC2771Context} from "@openzeppelin/contracts/metatx/ERC2771Context.sol"
 import {IERC721} from "@openzeppelin/contracts/token/ERC721/IERC721.sol";
 import {IERC721Receiver} from "@openzeppelin/contracts/token/ERC721/IERC721Receiver.sol";
 import {ERC165Checker} from "@openzeppelin/contracts/utils/introspection/ERC165Checker.sol";
+import {IERC165} from "@openzeppelin/contracts/utils/introspection/IERC165.sol";
 import {mulDiv, sqrt} from "@prb/math/src/Common.sol";
 
 import {IREVDeployer} from "./interfaces/IREVDeployer.sol";
@@ -839,6 +840,12 @@ contract REVDeployer is ERC2771Context, IREVDeployer, IERC721Receiver, IJBPayerT
             // Initialize the existing Juicebox project as a revnet by transferring the `JBProjects` NFT to this
             // deployer. This is irreversible.
             IERC721(PROJECTS).safeTransferFrom({from: owner, to: address(this), tokenId: revnetId});
+        }
+
+        // Pre-assign the canonical controller while unset so `CONTROLLER.launchRulesetsFor` does not attempt
+        // unauthorized self-assignment under an ownerless `JBDirectory`.
+        if (address(DIRECTORY.controllerOf(revnetId)) == address(0)) {
+            DIRECTORY.setControllerOf({projectId: revnetId, controller: IERC165(address(CONTROLLER))});
         }
 
         // Launch the revnet rulesets for the reserved or pre-existing blank project.
