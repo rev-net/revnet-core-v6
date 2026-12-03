@@ -13,6 +13,7 @@ import {IJBPermissioned} from "@bananapus/core-v6/src/interfaces/IJBPermissioned
 import {IJBPermissions} from "@bananapus/core-v6/src/interfaces/IJBPermissions.sol";
 import {IJBProjects} from "@bananapus/core-v6/src/interfaces/IJBProjects.sol";
 import {IJBRulesetApprovalHook} from "@bananapus/core-v6/src/interfaces/IJBRulesetApprovalHook.sol";
+import {IJBRulesetDataHook} from "@bananapus/core-v6/src/interfaces/IJBRulesetDataHook.sol";
 import {IJBTerminal} from "@bananapus/core-v6/src/interfaces/IJBTerminal.sol";
 import {JBConstants} from "@bananapus/core-v6/src/libraries/JBConstants.sol";
 import {JBPayerTrackerLib} from "@bananapus/core-v6/src/libraries/JBPayerTrackerLib.sol";
@@ -28,12 +29,15 @@ import {JBSplitGroup} from "@bananapus/core-v6/src/structs/JBSplitGroup.sol";
 import {JBTerminalConfig} from "@bananapus/core-v6/src/structs/JBTerminalConfig.sol";
 import {JBOwnable} from "@bananapus/ownable-v6/src/JBOwnable.sol";
 import {JBPermissionIds} from "@bananapus/permission-ids-v6/src/JBPermissionIds.sol";
+import {IJBRouterTerminalRegistry} from "@bananapus/router-terminal-v6/src/interfaces/IJBRouterTerminalRegistry.sol";
 import {IJBSuckerRegistry} from "@bananapus/suckers-v6/src/interfaces/IJBSuckerRegistry.sol";
 import {CTPublisher} from "@croptop/core-v6/src/CTPublisher.sol";
 import {CTAllowedPost} from "@croptop/core-v6/src/structs/CTAllowedPost.sol";
 import {ERC2771Context} from "@openzeppelin/contracts/metatx/ERC2771Context.sol";
 import {IERC721} from "@openzeppelin/contracts/token/ERC721/IERC721.sol";
 import {IERC721Receiver} from "@openzeppelin/contracts/token/ERC721/IERC721Receiver.sol";
+import {ERC165Checker} from "@openzeppelin/contracts/utils/introspection/ERC165Checker.sol";
+import {IERC165} from "@openzeppelin/contracts/utils/introspection/IERC165.sol";
 import {mulDiv, sqrt} from "@prb/math/src/Common.sol";
 
 import {IREVDeployer} from "./interfaces/IREVDeployer.sol";
@@ -65,6 +69,9 @@ contract REVDeployer is ERC2771Context, IREVDeployer, IERC721Receiver, IJBPayerT
     /// @notice Thrown when an auto-issuance is configured with the zero address as beneficiary.
     error REVDeployer_AutoIssuanceBeneficiaryZeroAddress(uint256 stageIndex, uint256 autoIssuanceIndex);
 
+    /// @notice Thrown when the configured buyback hook registry resolves to the zero address and cannot be pinned.
+    error REVDeployer_BuybackHookNotSet(uint256 revnetId);
+
     /// @notice Thrown when a stage's cash-out tax rate is at or above the maximum, which would disable cash-outs.
     error REVDeployer_CashOutsCantBeTurnedOffCompletely(uint256 cashOutTaxRate, uint256 maxCashOutTaxRate);
 
@@ -73,6 +80,9 @@ contract REVDeployer is ERC2771Context, IREVDeployer, IERC721Receiver, IJBPayerT
 
     /// @notice Thrown when native value is sent while deploying onto an existing revnet, which needs no creation fee.
     error REVDeployer_ProjectCreationFeeNotNeeded(uint256 revnetId, uint256 value);
+
+    /// @notice Thrown when the configured router terminal registry resolves to the zero address and cannot be pinned.
+    error REVDeployer_RouterTerminalNotSet(uint256 revnetId);
 
     /// @notice Thrown when deploying suckers for a revnet whose current ruleset does not allow it.
     error REVDeployer_RulesetDoesNotAllowDeployingSuckers(uint256 revnetId);
@@ -832,6 +842,12 @@ contract REVDeployer is ERC2771Context, IREVDeployer, IERC721Receiver, IJBPayerT
             IERC721(PROJECTS).safeTransferFrom({from: owner, to: address(this), tokenId: revnetId});
         }
 
+        // Pre-assign the canonical controller while unset so `CONTROLLER.launchRulesetsFor` does not attempt
+        // unauthorized self-assignment under an ownerless `JBDirectory`.
+        if (address(DIRECTORY.controllerOf(revnetId)) == address(0)) {
+            DIRECTORY.setControllerOf({projectId: revnetId, controller: IERC165(address(CONTROLLER))});
+        }
+
         // Launch the revnet rulesets for the reserved or pre-existing blank project.
         CONTROLLER.launchRulesetsFor({
             projectId: revnetId,
@@ -868,6 +884,10 @@ contract REVDeployer is ERC2771Context, IREVDeployer, IERC721Receiver, IJBPayerT
                 ++i;
             }
         }
+
+        // Permanently pin the revnet's resolved buyback hook and router terminal while this deployer still holds the
+        // `JBProjects` NFT so revnets remain immutable even as normal projects stay upgradeable by default.
+        _pinDefaultsFor(revnetId);
 
         // Transfer the JBProjects NFT to REVOwner. REVOwner is the project's authoritative owner.
         IERC721(PROJECTS).safeTransferFrom({from: address(this), to: OWNER, tokenId: revnetId});
@@ -1121,5 +1141,35 @@ contract REVDeployer is ERC2771Context, IREVDeployer, IERC721Receiver, IJBPayerT
         cashOutDelay = block.timestamp + CASH_OUT_DELAY;
 
         emit SetCashOutDelay({revnetId: revnetId, cashOutDelay: cashOutDelay, caller: _msgSender()});
+    }
+
+    /// @notice Permanently pins and locks the revnet's resolved buyback hook and router terminal in their respective
+    /// registries while this deployer still owns the `JBProjects` NFT.
+    /// @dev Skips locking when a registry is unset or already locked. Reverts if a configured registry resolves to
+    /// `address(0)` so a revnet is never left unlocked against a misconfigured registry. Uses `ERC165Checker` before
+    /// calling `IJBRouterTerminalRegistry` so non-registry terminals are skipped cleanly without `try/catch`.
+    /// @param revnetId The ID of the revnet whose default registry bindings should be pinned.
+    function _pinDefaultsFor(uint256 revnetId) internal {
+        // Pin and lock the resolved buyback hook implementation if configured and not already locked.
+        if (address(BUYBACK_HOOK) != address(0) && !BUYBACK_HOOK.hasLockedHook(revnetId)) {
+            IJBRulesetDataHook buybackHook = BUYBACK_HOOK.hookOf(revnetId);
+            if (address(buybackHook) == address(0)) revert REVDeployer_BuybackHookNotSet(revnetId);
+            BUYBACK_HOOK.lockHookFor({projectId: revnetId, expectedHook: buybackHook});
+        }
+
+        // Pin and lock the resolved router terminal implementation if configured as a registry and not already locked.
+        if (
+            address(ROUTER_TERMINAL_REGISTRY) != address(0)
+                && ERC165Checker.supportsInterface({
+                    account: address(ROUTER_TERMINAL_REGISTRY), interfaceId: type(IJBRouterTerminalRegistry).interfaceId
+                })
+        ) {
+            IJBRouterTerminalRegistry routerRegistry = IJBRouterTerminalRegistry(address(ROUTER_TERMINAL_REGISTRY));
+            if (!routerRegistry.hasLockedTerminal(revnetId)) {
+                IJBTerminal routerTerminal = routerRegistry.terminalOf(revnetId);
+                if (address(routerTerminal) == address(0)) revert REVDeployer_RouterTerminalNotSet(revnetId);
+                routerRegistry.lockTerminalFor({projectId: revnetId, expectedTerminal: routerTerminal});
+            }
+        }
     }
 }
