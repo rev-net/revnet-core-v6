@@ -8,6 +8,7 @@ import {IJBMultiTerminal} from "@bananapus/core-v6/src/interfaces/IJBMultiTermin
 import {IJBPayoutTerminal} from "@bananapus/core-v6/src/interfaces/IJBPayoutTerminal.sol";
 import {IJBPermissioned} from "@bananapus/core-v6/src/interfaces/IJBPermissioned.sol";
 import {IJBPrices} from "@bananapus/core-v6/src/interfaces/IJBPrices.sol";
+import {IJBProjects} from "@bananapus/core-v6/src/interfaces/IJBProjects.sol";
 import {IJBTerminal} from "@bananapus/core-v6/src/interfaces/IJBTerminal.sol";
 import {IJBTokenUriResolver} from "@bananapus/core-v6/src/interfaces/IJBTokenUriResolver.sol";
 import {JBCashOuts} from "@bananapus/core-v6/src/libraries/JBCashOuts.sol";
@@ -27,6 +28,8 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {ERC721} from "@openzeppelin/contracts/token/ERC721/ERC721.sol";
 import {Address} from "@openzeppelin/contracts/utils/Address.sol";
 import {Context} from "@openzeppelin/contracts/utils/Context.sol";
+import {ERC165Checker} from "@openzeppelin/contracts/utils/introspection/ERC165Checker.sol";
+import {IERC165} from "@openzeppelin/contracts/utils/introspection/IERC165.sol";
 import {mulDiv} from "@prb/math/src/Common.sol";
 import {IAllowanceTransfer} from "@uniswap/permit2/src/interfaces/IAllowanceTransfer.sol";
 import {IPermit2} from "@uniswap/permit2/src/interfaces/IPermit2.sol";
@@ -178,6 +181,9 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
     /// @notice A contract that stores prices for each revnet.
     IJBPrices public immutable override PRICES;
 
+    /// @notice The Juicebox project NFT contract used to resolve each revnet's owner.
+    IJBProjects public immutable override PROJECTS;
+
     /// @notice The ID of the REV revnet that will receive the fees.
     uint256 public immutable override REV_ID;
 
@@ -272,6 +278,7 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
     {
         CONTROLLER = controller;
         DIRECTORY = controller.DIRECTORY();
+        PROJECTS = controller.PROJECTS();
         TERMINAL = terminal;
         PRICES = controller.PRICES();
         REV_ID = revId;
@@ -330,7 +337,7 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
             collateralCount: collateralCount,
             decimals: decimals,
             currency: currency,
-            multiTerminal: TERMINAL,
+            multiTerminal: _terminalOf(revnetId),
             currentStage: currentRuleset
         });
 
@@ -463,7 +470,7 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
         });
 
         // Get the total amount of tokens in circulation.
-        uint256 totalSupply = CONTROLLER.totalTokenSupplyWithReservedTokensOf(revnetId);
+        uint256 totalSupply = _controllerOf(revnetId).totalTokenSupplyWithReservedTokensOf(revnetId);
 
         // Get a reference to the collateral being used to secure loans.
         uint256 totalCollateral = totalCollateralOf[revnetId];
@@ -510,6 +517,7 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
     /// @param loan The loan to determine the borrow amount for.
     /// @param revnetId The ID of the revnet to borrow from.
     /// @param collateralCount The amount of collateral to secure the loan with.
+    /// @param multiTerminal The revnet's active multi terminal.
     /// @param currentRuleset The pre-fetched current ruleset.
     /// @return borrowableCapacity The economic ceiling for the collateral. See `_borrowableAmountFrom`.
     /// @return liveTreasurySurplus The amount the terminal can actually disburse right now. See
@@ -518,6 +526,7 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
         REVLoan storage loan,
         uint256 revnetId,
         uint256 collateralCount,
+        IJBPayoutTerminal multiTerminal,
         JBRuleset memory currentRuleset
     )
         internal
@@ -527,16 +536,16 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
         // If there's no collateral, there's no loan.
         if (collateralCount == 0) return (0, 0);
 
-        // Keep a reference to the token's accounting context from the canonical treasury terminal.
+        // Keep a reference to the token's accounting context from the revnet's active multi terminal.
         JBAccountingContext memory context =
-            TERMINAL.accountingContextForTokenOf({projectId: revnetId, token: loan.sourceToken});
+            multiTerminal.accountingContextForTokenOf({projectId: revnetId, token: loan.sourceToken});
 
         return _borrowableAmountFrom({
             revnetId: revnetId,
             collateralCount: collateralCount,
             decimals: context.decimals,
             currency: context.currency,
-            multiTerminal: TERMINAL,
+            multiTerminal: multiTerminal,
             currentStage: currentRuleset
         });
     }
@@ -561,11 +570,19 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
         return super._contextSuffixLength();
     }
 
+    /// @notice Returns the live controller for a revnet from `DIRECTORY`, falling back to `CONTROLLER` if unset.
+    /// @param revnetId The ID of the revnet.
+    /// @return controller The revnet's active controller.
+    function _controllerOf(uint256 revnetId) internal view returns (IJBController controller) {
+        IERC165 liveController = DIRECTORY.controllerOf(revnetId);
+        controller = address(liveController) != address(0) ? IJBController(address(liveController)) : CONTROLLER;
+    }
+
     /// @notice Returns the current ruleset for a revnet. Consolidates ABI encode/decode to a single site.
     /// @param revnetId The ID of the revnet.
     /// @return currentRuleset The current ruleset.
     function _currentRulesetOf(uint256 revnetId) internal view returns (JBRuleset memory currentRuleset) {
-        (currentRuleset,) = CONTROLLER.currentRulesetOf(revnetId);
+        (currentRuleset,) = _controllerOf(revnetId).currentRulesetOf(revnetId);
     }
 
     /// @notice Determines the source fee amount for a loan when paying off a certain amount.
@@ -615,6 +632,21 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
     function _singleTerminalArray(IJBTerminal terminal) internal pure returns (IJBTerminal[] memory terminals) {
         terminals = new IJBTerminal[](1);
         terminals[0] = terminal;
+    }
+
+    /// @notice Returns the active multi terminal for a revnet, resolving through its `IREVOwner` when applicable and
+    /// falling back to `TERMINAL` otherwise.
+    /// @param revnetId The ID of the revnet.
+    /// @return multiTerminal The revnet's active payout terminal.
+    function _terminalOf(uint256 revnetId) internal view returns (IJBPayoutTerminal multiTerminal) {
+        address owner = PROJECTS.ownerOf(revnetId);
+        if (ERC165Checker.supportsInterface({account: owner, interfaceId: type(IREVOwner).interfaceId})) {
+            IJBTerminal resolvedTerminal = IREVOwner(owner).multiTerminalOf(revnetId);
+            if (address(resolvedTerminal) != address(0)) {
+                return IJBPayoutTerminal(address(resolvedTerminal));
+            }
+        }
+        return TERMINAL;
     }
 
     /// @notice The total borrowed amount from a revnet, aggregated across all loan sources.
@@ -953,8 +985,9 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
         // Get a reference to the revnet ID of the loan being repaid.
         uint256 revnetId = revnetIdOfLoanWith(loanId);
 
-        // Cache the current ruleset once for borrow amount calculation.
+        // Cache the current ruleset and active multi terminal once for borrow amount calculation and settlement.
         JBRuleset memory currentRuleset = _currentRulesetOf(revnetId);
+        IJBPayoutTerminal multiTerminal = _terminalOf(revnetId);
 
         // Scope to limit newBorrowAmount's stack lifetime.
         uint256 repayBorrowAmount;
@@ -966,6 +999,7 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
                 loan: loan,
                 revnetId: revnetId,
                 collateralCount: loan.collateral - collateralCountToReturn,
+                multiTerminal: multiTerminal,
                 currentRuleset: currentRuleset
             });
 
@@ -1032,7 +1066,8 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
             sourceFeeAmount: sourceFeeAmount,
             collateralCountToReturn: collateralCountToReturn,
             beneficiary: beneficiary,
-            loanOwner: loanOwner
+            loanOwner: loanOwner,
+            multiTerminal: multiTerminal
         });
 
         // If the max repay amount is greater than the repay amount, return the difference back to the payer.
@@ -1191,7 +1226,7 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
         totalCollateralOf[revnetId] += amount;
 
         // Permanently burn the tokens that are tracked as collateral. These are only re-minted upon repayment.
-        CONTROLLER.burnTokensOf({holder: holder, projectId: revnetId, tokenCount: amount, memo: ""});
+        _controllerOf(revnetId).burnTokensOf({holder: holder, projectId: revnetId, tokenCount: amount, memo: ""});
     }
 
     /// @notice Add a new amount to the loan that is greater than the previous amount.
@@ -1201,12 +1236,14 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
     /// accounting context.
     /// @param sourceFeeAmount The fee amount taken from the revnet acting as the source of the loan.
     /// @param beneficiary The address to receive the borrowed funds and any tokens resulting from paying fees.
+    /// @param multiTerminal The revnet's active multi terminal.
     function _addTo(
         REVLoan memory loan,
         uint256 revnetId,
         uint256 addedBorrowAmount,
         uint256 sourceFeeAmount,
-        address payable beneficiary
+        address payable beneficiary,
+        IJBPayoutTerminal multiTerminal
     )
         internal
     {
@@ -1226,10 +1263,10 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
         uint256 netAmountPaidOut;
         {
             JBAccountingContext memory context =
-                TERMINAL.accountingContextForTokenOf({projectId: revnetId, token: sourceToken});
+                multiTerminal.accountingContextForTokenOf({projectId: revnetId, token: sourceToken});
 
             // Pull the amount to be loaned out of the revnet. This will incur the protocol fee.
-            netAmountPaidOut = TERMINAL.useAllowanceOf({
+            netAmountPaidOut = multiTerminal.useAllowanceOf({
                 projectId: revnetId,
                 token: sourceToken,
                 amount: addedBorrowAmount,
@@ -1287,6 +1324,7 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
     /// @param sourceFeeAmount The fee amount taken from the revnet acting as the source of the loan.
     /// @param beneficiary The address to receive the returned collateral and any tokens resulting from paying fees.
     /// @param holder The address whose tokens to use as collateral (burned).
+    /// @param multiTerminal The revnet's active multi terminal.
     function _adjust(
         REVLoan storage loan,
         uint256 revnetId,
@@ -1294,7 +1332,8 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
         uint256 newCollateralCount,
         uint256 sourceFeeAmount,
         address payable beneficiary,
-        address holder
+        address holder,
+        IJBPayoutTerminal multiTerminal
     )
         internal
     {
@@ -1334,11 +1373,14 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
                 revnetId: revnetId,
                 addedBorrowAmount: addedBorrowAmount,
                 sourceFeeAmount: sourceFeeAmount,
-                beneficiary: beneficiary
+                beneficiary: beneficiary,
+                multiTerminal: multiTerminal
             });
             // ... or pay off the loan if needed.
         } else if (repaidBorrowAmount > 0) {
-            _removeFrom({loan: loan, revnetId: revnetId, repaidBorrowAmount: repaidBorrowAmount});
+            _removeFrom({
+                loan: loan, revnetId: revnetId, repaidBorrowAmount: repaidBorrowAmount, multiTerminal: multiTerminal
+            });
         }
 
         // Return collateral if needed.
@@ -1351,7 +1393,7 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
         // Pay the source fee. If the terminal cannot take it, it is held for a retry, never handed to the beneficiary.
         if (sourceFeeAmount > 0) {
             _payFeeOrHold({
-                terminal: TERMINAL,
+                terminal: multiTerminal,
                 projectId: revnetId,
                 token: sourceToken,
                 amount: sourceFeeAmount,
@@ -1409,13 +1451,15 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
         // A loan needs to have collateral.
         if (collateralCount == 0) revert REVLoans_ZeroCollateralLoanIsInvalid({collateralCount: collateralCount});
 
-        // Cache the current ruleset once — used by source validation, _cashOutDelayOf, and _borrowAmountFrom.
+        // Cache the current ruleset and active multi terminal once.
         JBRuleset memory currentRuleset = _currentRulesetOf(revnetId);
+        IJBPayoutTerminal multiTerminal = _terminalOf(revnetId);
 
-        // Make sure the token's accounting context exists on the canonical multi terminal for this revnet. An
-        // unaccepted token reads as an empty accounting context from the terminal store, which must not be treated as
-        // a valid zero-decimal/zero-currency loan source.
-        JBAccountingContext memory context = TERMINAL.accountingContextForTokenOf({projectId: revnetId, token: token});
+        // Make sure the token's accounting context exists on the revnet's active multi terminal. An unaccepted token
+        // reads as an empty accounting context from the terminal store, which must not be treated as a valid
+        // zero-decimal/zero-currency loan source.
+        JBAccountingContext memory context =
+            multiTerminal.accountingContextForTokenOf({projectId: revnetId, token: token});
         if (context.token != token) revert REVLoans_InvalidAccountingContext({revnetId: revnetId, token: token});
 
         // Make sure the prepaid fee percent is between `MIN_PREPAID_FEE_PERCENT` and `MAX_PREPAID_FEE_PERCENT`.
@@ -1452,7 +1496,11 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
         // Get the amount of the loan, using the cached ruleset. Opening a borrow draws these funds from the terminal,
         // so cap the amount at the live treasury surplus to keep it executable in the current state.
         (uint256 borrowableCapacity, uint256 liveTreasurySurplus) = _borrowAmountFrom({
-            loan: loan, revnetId: revnetId, collateralCount: collateralCount, currentRuleset: currentRuleset
+            loan: loan,
+            revnetId: revnetId,
+            collateralCount: collateralCount,
+            multiTerminal: multiTerminal,
+            currentRuleset: currentRuleset
         });
         uint256 borrowAmount = borrowableCapacity > liveTreasurySurplus ? liveTreasurySurplus : borrowableCapacity;
 
@@ -1475,7 +1523,8 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
             newCollateralCount: collateralCount,
             sourceFeeAmount: sourceFeeAmount,
             beneficiary: beneficiary,
-            holder: holder
+            holder: holder,
+            multiTerminal: multiTerminal
         });
 
         // Mint the loan NFT to the holder.
@@ -1541,14 +1590,19 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
         // Keep a reference to the new collateral amount.
         uint256 newCollateralCount = loan.collateral - collateralCountToRemove;
 
-        // Cache the current ruleset for borrow amount calculation.
+        // Cache the current ruleset and active multi terminal for borrow amount calculation and adjustment.
         JBRuleset memory currentRuleset = _currentRulesetOf(revnetId);
+        IJBPayoutTerminal multiTerminal = _terminalOf(revnetId);
 
         // Keep a reference to the new borrow amount. This is a solvency check on the reduced collateral against the
         // existing debt — the loan's amount is unchanged and no fresh funds are drawn — so it uses the economic
         // ceiling and ignores the live treasury surplus.
         (uint256 borrowAmount,) = _borrowAmountFrom({
-            loan: loan, revnetId: revnetId, collateralCount: newCollateralCount, currentRuleset: currentRuleset
+            loan: loan,
+            revnetId: revnetId,
+            collateralCount: newCollateralCount,
+            multiTerminal: multiTerminal,
+            currentRuleset: currentRuleset
         });
 
         // Make sure the borrow amount is not less than the original loan's amount.
@@ -1581,7 +1635,8 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
             sourceFeeAmount: 0,
             beneficiary: payable(loanOwner), // Return collateral to the loan owner, who will have the returned
             // collateral tokens debited from their balance for the new loan.
-            holder: loanOwner // Only used if collateral is added (not the case here — collateral is being returned).
+            holder: loanOwner, // Only used if collateral is added (not the case here — collateral is being returned).
+            multiTerminal: multiTerminal
         });
 
         // Mint the replacement loan to the loan owner.
@@ -1605,19 +1660,28 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
     /// @param revnetId The ID of the revnet the loan is in.
     /// @param repaidBorrowAmount The amount to pay off, denominated in the token of the source's accounting
     /// context.
-    function _removeFrom(REVLoan memory loan, uint256 revnetId, uint256 repaidBorrowAmount) internal {
+    /// @param multiTerminal The revnet's active multi terminal.
+    function _removeFrom(
+        REVLoan memory loan,
+        uint256 revnetId,
+        uint256 repaidBorrowAmount,
+        IJBPayoutTerminal multiTerminal
+    )
+        internal
+    {
         address sourceToken = loan.sourceToken;
 
-        IJBMultiTerminal terminal = IJBMultiTerminal(address(TERMINAL));
+        IJBMultiTerminal terminal = IJBMultiTerminal(address(multiTerminal));
 
         // Snapshot the credited terminal balance so fee-on-transfer source tokens cannot under-repay the revnet.
-        uint256 balanceBefore = terminal.STORE().balanceOf(address(TERMINAL), revnetId, sourceToken);
+        uint256 balanceBefore = terminal.STORE().balanceOf(address(multiTerminal), revnetId, sourceToken);
 
         // Increase the allowance for the beneficiary.
-        uint256 payValue = _beforeTransferTo({to: address(TERMINAL), token: sourceToken, amount: repaidBorrowAmount});
+        uint256 payValue =
+            _beforeTransferTo({to: address(multiTerminal), token: sourceToken, amount: repaidBorrowAmount});
 
         // Add the loaned amount back to the revnet.
-        TERMINAL.addToBalanceOf{value: payValue}({
+        multiTerminal.addToBalanceOf{value: payValue}({
             projectId: revnetId,
             token: sourceToken,
             amount: repaidBorrowAmount,
@@ -1626,7 +1690,8 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
             metadata: bytes(abi.encodePacked(REV_ID))
         });
 
-        uint256 creditedAmount = terminal.STORE().balanceOf(address(TERMINAL), revnetId, sourceToken) - balanceBefore;
+        uint256 creditedAmount =
+            terminal.STORE().balanceOf(address(multiTerminal), revnetId, sourceToken) - balanceBefore;
 
         if (creditedAmount != repaidBorrowAmount) {
             revert REVLoans_FeeOnTransferSourceUnsupported({
@@ -1637,7 +1702,7 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
         // Decrement the total amount of a token being loaned out by the revnet.
         totalBorrowedFrom[revnetId][sourceToken] -= repaidBorrowAmount;
 
-        _afterTransferTo({to: address(TERMINAL), token: sourceToken});
+        _afterTransferTo({to: address(multiTerminal), token: sourceToken});
     }
 
     /// @notice Pay down a loan.
@@ -1648,6 +1713,7 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
     /// @param collateralCountToReturn The amount of collateral to return that the loan no longer requires.
     /// @param beneficiary The address to receive the returned collateral and any tokens resulting from paying fees.
     /// @param loanOwner The owner of the loan NFT (receives replacement loan if partial repay).
+    /// @param multiTerminal The revnet's active multi terminal.
     function _repayLoan(
         uint256 loanId,
         REVLoan storage loan,
@@ -1656,7 +1722,8 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
         uint256 sourceFeeAmount,
         uint256 collateralCountToReturn,
         address payable beneficiary,
-        address loanOwner
+        address loanOwner,
+        IJBPayoutTerminal multiTerminal
     )
         internal
         returns (uint256, REVLoan memory)
@@ -1677,7 +1744,9 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
                 newCollateralCount: 0,
                 sourceFeeAmount: sourceFeeAmount,
                 beneficiary: beneficiary,
-                holder: _msgSender() // Only used if collateral is added (not the case here — collateral is returned).
+                holder: _msgSender(), // Only used if collateral is added (not the case here — collateral is
+                // returned).
+                multiTerminal: multiTerminal
             });
 
             // Snapshot the zeroed loan for the return value (reflects post-repay state).
@@ -1727,7 +1796,9 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
                 newCollateralCount: paidOffLoan.collateral - collateralCountToReturn,
                 sourceFeeAmount: sourceFeeAmount,
                 beneficiary: beneficiary,
-                holder: _msgSender() // Only used if collateral is added (not the case here — collateral is returned).
+                holder: _msgSender(), // Only used if collateral is added (not the case here — collateral is
+                // returned).
+                multiTerminal: multiTerminal
             });
 
             emit RepayLoan({
@@ -1759,7 +1830,8 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
         totalCollateralOf[revnetId] -= collateralCount;
 
         // Mint the collateral tokens back to the loan payer.
-        CONTROLLER.mintTokensOf({
+        _controllerOf(revnetId)
+            .mintTokensOf({
             projectId: revnetId,
             tokenCount: collateralCount,
             beneficiary: beneficiary,

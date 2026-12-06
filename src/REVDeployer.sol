@@ -34,6 +34,7 @@ import {CTAllowedPost} from "@croptop/core-v6/src/structs/CTAllowedPost.sol";
 import {ERC2771Context} from "@openzeppelin/contracts/metatx/ERC2771Context.sol";
 import {IERC721} from "@openzeppelin/contracts/token/ERC721/IERC721.sol";
 import {IERC721Receiver} from "@openzeppelin/contracts/token/ERC721/IERC721Receiver.sol";
+import {IERC165} from "@openzeppelin/contracts/utils/introspection/IERC165.sol";
 import {mulDiv, sqrt} from "@prb/math/src/Common.sol";
 
 import {IREVDeployer} from "./interfaces/IREVDeployer.sol";
@@ -273,12 +274,13 @@ contract REVDeployer is ERC2771Context, IREVDeployer, IERC721Receiver, IJBPayerT
     }
 
     /// @notice Initialize fund access limits for the loan contract.
-    /// @dev Returns an unlimited surplus allowance for each accepted token in the canonical multi terminal.
+    /// @dev Returns an unlimited surplus allowance for each accepted token using wildcard `terminal: address(0)` so
+    /// loan allowances remain valid across terminal migrations.
     /// @param accountingContextsToAccept The accounting contexts the canonical multi terminal should accept.
     /// @return fundAccessLimitGroups The fund access limit groups for the loans.
     function _makeLoanFundAccessLimits(JBAccountingContext[] calldata accountingContextsToAccept)
         internal
-        view
+        pure
         returns (JBFundAccessLimitGroup[] memory fundAccessLimitGroups)
     {
         // Initialize the fund access limit groups.
@@ -292,9 +294,10 @@ contract REVDeployer is ERC2771Context, IREVDeployer, IERC721Receiver, IJBPayerT
             JBCurrencyAmount[] memory loanAllowances = new JBCurrencyAmount[](1);
             loanAllowances[0] = JBCurrencyAmount({currency: accountingContext.currency, amount: type(uint224).max});
 
-            // Set up the fund access limits for the loans.
+            // Set up the fund access limits for the loans with wildcard terminal `address(0)` so allowances survive
+            // terminal migrations.
             fundAccessLimitGroups[i] = JBFundAccessLimitGroup({
-                terminal: address(MULTI_TERMINAL),
+                terminal: address(0),
                 token: accountingContext.token,
                 payoutLimits: new JBCurrencyAmount[](0),
                 surplusAllowances: loanAllowances
@@ -327,8 +330,15 @@ contract REVDeployer is ERC2771Context, IREVDeployer, IERC721Receiver, IJBPayerT
         metadata.cashOutTaxRate = stageConfiguration.cashOutTaxRate;
         metadata.baseCurrency = baseCurrency;
         metadata.scopeCashOutsToLocalBalances = scopeCashOutsToLocalBalances;
-        // Allow `REVOwner` to auto-mint configured allocations and handle pay/cash-out callbacks.
+        // Allow `REVOwner` to auto-mint configured allocations, execute allowlisted controller/terminal migrations
+        // (including copying accounting contexts onto the migrated terminal) when directed by the revnet's operator,
+        // and forward pay/cash-out callbacks to the revnet's runtime. `REVOwner` never grants the corresponding
+        // permissions to operators directly.
         metadata.allowOwnerMinting = true;
+        metadata.allowSetController = true;
+        metadata.allowSetTerminals = true;
+        metadata.allowTerminalMigration = true;
+        metadata.allowAddAccountingContext = true;
         metadata.useDataHookForPay = true;
         metadata.useDataHookForCashOut = true;
         metadata.dataHook = OWNER;
@@ -639,8 +649,11 @@ contract REVDeployer is ERC2771Context, IREVDeployer, IERC721Receiver, IJBPayerT
         // Make sure the caller is the revnet's operator.
         _checkIfIsOperatorOf({revnetId: revnetId, operator: _msgSender()});
 
-        // Check if the current ruleset allows deploying new suckers.
-        (, JBRulesetMetadata memory metadata) = CONTROLLER.currentRulesetOf(revnetId);
+        // Check if the current ruleset allows deploying new suckers, querying the revnet's active controller.
+        IERC165 currentController = DIRECTORY.controllerOf(revnetId);
+        IJBController controller =
+            address(currentController) != address(0) ? IJBController(address(currentController)) : CONTROLLER;
+        (, JBRulesetMetadata memory metadata) = controller.currentRulesetOf(revnetId);
 
         // Check the third bit, it indicates if the ruleset allows new suckers to be deployed.
         bool allowsDeployingSuckers = ((metadata.metadata >> 2) & 1) == 1;
@@ -830,6 +843,11 @@ contract REVDeployer is ERC2771Context, IREVDeployer, IERC721Receiver, IJBPayerT
             // Initialize the existing Juicebox project as a revnet by transferring the `JBProjects` NFT to this
             // deployer. This is irreversible.
             IERC721(PROJECTS).safeTransferFrom({from: owner, to: address(this), tokenId: revnetId});
+        }
+
+        // Pre-assign the canonical controller when unset before launching rulesets.
+        if (address(DIRECTORY.controllerOf(revnetId)) == address(0)) {
+            DIRECTORY.setControllerOf({projectId: revnetId, controller: IERC165(address(CONTROLLER))});
         }
 
         // Launch the revnet rulesets for the reserved or pre-existing blank project.
