@@ -99,6 +99,10 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
     /// @notice Thrown when native value is sent for a loan source token that is not the native token.
     error REVLoans_NoMsgValueAllowed(uint256 msgValue, address token);
 
+    /// @notice Thrown when attempting to open a new loan on a retired loans contract that is no longer active for the
+    /// revnet.
+    error REVLoans_NotActiveLoans(uint256 revnetId, address loans);
+
     /// @notice Thrown when the collateral requested to remove exceeds the loan's collateral.
     error REVLoans_NotEnoughCollateral(uint256 collateralCountToRemove, uint256 loanCollateral);
 
@@ -342,8 +346,11 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
         });
 
         // What a borrow can execute right now is capped at the terminal's live balance — opening a borrow draws from
-        // it.
-        borrowableNow = borrowableCapacity > liveTreasurySurplus ? liveTreasurySurplus : borrowableCapacity;
+        // it. A retired loans contract cannot open new loans, so `borrowableNow` is zero while `borrowableCapacity`
+        // still reflects the full economic valuation for repay/reallocate previews.
+        borrowableNow = _isRetiredFor(revnetId)
+            ? 0
+            : (borrowableCapacity > liveTreasurySurplus ? liveTreasurySurplus : borrowableCapacity);
     }
 
     /// @notice Get a loan's full details -- amount, collateral, creation time, prepaid fee, and source.
@@ -396,6 +403,82 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
     //*********************************************************************//
     // -------------------------- internal views ------------------------- //
     //*********************************************************************//
+
+    /// @notice Aggregates total outstanding borrowed value and collateral across all active and winding-down loan
+    /// contracts for `revnetId` when the revnet is owned by an `IREVOwner`, falling back to this contract's own loan
+    /// state otherwise.
+    /// @param revnetId The ID of the revnet to check.
+    /// @param decimals The decimals to use for the resulting fixed point value.
+    /// @param currency The currency to denominate the resulting borrowed value in.
+    /// @param multiTerminal The revnet's active canonical multi terminal.
+    /// @return totalBorrowed The aggregated borrowed value across all active and prior loan contracts.
+    /// @return totalCollateral The aggregated collateral count across all active and prior loan contracts.
+    function _aggregateLoanStateOf(
+        uint256 revnetId,
+        uint256 decimals,
+        uint256 currency,
+        IJBTerminal multiTerminal
+    )
+        internal
+        view
+        returns (uint256 totalBorrowed, uint256 totalCollateral)
+    {
+        address owner = PROJECTS.ownerOf(revnetId);
+        if (!ERC165Checker.supportsInterface({account: owner, interfaceId: type(IREVOwner).interfaceId})) {
+            return (
+                _totalBorrowedFrom({
+                    revnetId: revnetId, decimals: decimals, currency: currency, multiTerminal: multiTerminal
+                }),
+                totalCollateralOf[revnetId]
+            );
+        }
+
+        IREVLoans[] memory allLoans = IREVOwner(owner).allLoansOf(revnetId);
+        bool seenSelf;
+        for (uint256 l; l < allLoans.length;) {
+            IREVLoans loans = allLoans[l];
+            if (address(loans) == address(this)) {
+                seenSelf = true;
+                totalCollateral += totalCollateralOf[revnetId];
+                totalBorrowed += _totalBorrowedFrom({
+                    revnetId: revnetId, decimals: decimals, currency: currency, multiTerminal: multiTerminal
+                });
+            } else if (address(loans) != address(0) && address(loans).code.length != 0) {
+                totalCollateral += loans.totalCollateralOf(revnetId);
+                address[] memory sources = loans.loanSourceTokensOf(revnetId);
+                IJBPrices loanPrices;
+                for (uint256 i; i < sources.length;) {
+                    address sourceToken = sources[i];
+                    uint256 tokensLoaned = loans.totalBorrowedFrom({revnetId: revnetId, token: sourceToken});
+                    if (tokensLoaned != 0) {
+                        if (address(loanPrices) == address(0)) loanPrices = loans.PRICES();
+                        totalBorrowed += _borrowedValueOf({
+                            revnetId: revnetId,
+                            sourceToken: sourceToken,
+                            tokensLoaned: tokensLoaned,
+                            decimals: decimals,
+                            currency: currency,
+                            multiTerminal: multiTerminal,
+                            prices: loanPrices
+                        });
+                    }
+                    unchecked {
+                        ++i;
+                    }
+                }
+            }
+            unchecked {
+                ++l;
+            }
+        }
+
+        if (!seenSelf) {
+            totalCollateral += totalCollateralOf[revnetId];
+            totalBorrowed += _totalBorrowedFrom({
+                revnetId: revnetId, decimals: decimals, currency: currency, multiTerminal: multiTerminal
+            });
+        }
+    }
 
     /// @notice Checks this contract's balance of a specific token.
     /// @param token The address of the token to check.
@@ -463,17 +546,14 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
             currency: currency
         });
 
-        // Get the total amount the revnet currently has loaned out, denominated in the requested currency and
-        // decimals.
-        uint256 totalBorrowed = _totalBorrowedFrom({
+        // Get the total amount the revnet currently has loaned out and total collateral across all active and
+        // winding-down loan contracts, denominated in the requested currency and decimals.
+        (uint256 totalBorrowed, uint256 totalCollateral) = _aggregateLoanStateOf({
             revnetId: revnetId, decimals: decimals, currency: currency, multiTerminal: multiTerminal
         });
 
         // Get the total amount of tokens in circulation.
         uint256 totalSupply = _controllerOf(revnetId).totalTokenSupplyWithReservedTokensOf(revnetId);
-
-        // Get a reference to the collateral being used to secure loans.
-        uint256 totalCollateral = totalCollateralOf[revnetId];
 
         // Only live token supply is counted here, then loan collateral is added back because loans burn collateral
         // while borrowers still have a repayable claim on it. Ordinary voluntary burns are not tracked as hidden
@@ -550,6 +630,65 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
         });
     }
 
+    /// @notice Normalizes and converts a single loan source's borrowed token balance into `currency` with `decimals`.
+    /// @dev Cross-currency sources fail closed if the price is zero. Core `JBPrices` reverts before returning zero;
+    /// the local zero check below covers mocked or nonconforming price modules so a source is never silently ignored.
+    /// @param revnetId The ID of the revnet.
+    /// @param sourceToken The token borrowed from the revnet.
+    /// @param tokensLoaned The raw borrowed token amount in the source token's native decimals.
+    /// @param decimals The target decimals for the resulting fixed point value.
+    /// @param currency The target currency for the resulting value.
+    /// @param multiTerminal The revnet's active canonical multi terminal.
+    /// @param prices The price feed module for the loan contract owning this source.
+    /// @return The normalized and currency-converted borrowed value.
+    function _borrowedValueOf(
+        uint256 revnetId,
+        address sourceToken,
+        uint256 tokensLoaned,
+        uint256 decimals,
+        uint256 currency,
+        IJBTerminal multiTerminal,
+        IJBPrices prices
+    )
+        internal
+        view
+        returns (uint256)
+    {
+        // Get the current accounting context for the source token from the terminal being evaluated.
+        JBAccountingContext memory context =
+            multiTerminal.accountingContextForTokenOf({projectId: revnetId, token: sourceToken});
+        if (context.token != sourceToken) {
+            revert REVLoans_InvalidAccountingContext({revnetId: revnetId, token: sourceToken});
+        }
+
+        // Normalize the token amount from the source's decimals to the target decimals.
+        uint256 normalizedTokens;
+        if (context.decimals > decimals) {
+            normalizedTokens = tokensLoaned / (10 ** (context.decimals - decimals));
+        } else if (context.decimals < decimals) {
+            normalizedTokens = tokensLoaned * (10 ** (decimals - context.decimals));
+        } else {
+            normalizedTokens = tokensLoaned;
+        }
+
+        // If the currency matches, return the normalized amount directly.
+        if (context.currency == currency) return normalizedTokens;
+
+        // Otherwise, convert via the price feed. `JBPrices` itself rejects a zero price, but the explicit local check
+        // keeps the fail-closed behavior whenever a source returns 0 directly.
+        uint256 pricePerUnit = prices.pricePerUnitOf({
+            projectId: revnetId, pricingCurrency: context.currency, unitCurrency: currency, decimals: decimals
+        });
+
+        // A zero denominator would either panic below or, if skipped, hide outstanding debt. Revert instead so
+        // misconfigured cross-currency sources cannot make borrowers appear safer than they are.
+        if (pricePerUnit == 0) {
+            revert REVLoans_ZeroPrice({revnetId: revnetId, pricingCurrency: context.currency, unitCurrency: currency});
+        }
+
+        return mulDiv({x: normalizedTokens, y: 10 ** decimals, denominator: pricePerUnit});
+    }
+
     /// @notice Returns the cash out delay timestamp using a pre-fetched ruleset.
     /// @param revnetId The ID of the revnet.
     /// @param currentRuleset The pre-fetched current ruleset.
@@ -612,6 +751,16 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
     /// @return The token ID of the 721.
     function _generateLoanId(uint256 revnetId, uint256 loanNumber) internal pure returns (uint256) {
         return (revnetId * _LOAN_ID_NAMESPACE_SIZE) + loanNumber;
+    }
+
+    /// @notice Returns whether this loans contract has been retired for `revnetId` by its `IREVOwner`.
+    /// @param revnetId The ID of the revnet.
+    /// @return isRetired True if `revnetId` is owned by an `IREVOwner` whose active `loansOf(revnetId)` is not this
+    /// contract.
+    function _isRetiredFor(uint256 revnetId) internal view returns (bool isRetired) {
+        address owner = PROJECTS.ownerOf(revnetId);
+        return ERC165Checker.supportsInterface({account: owner, interfaceId: type(IREVOwner).interfaceId})
+            && address(IREVOwner(owner).loansOf(revnetId)) != address(this);
     }
 
     /// @notice The calldata. Preferred to use over `msg.data`.
@@ -684,40 +833,15 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
             // Skip if no tokens are loaned from this source.
             if (tokensLoaned == 0) continue;
 
-            // Get the current accounting context for the source token from the terminal being evaluated.
-            JBAccountingContext memory context =
-                multiTerminal.accountingContextForTokenOf({projectId: revnetId, token: sourceToken});
-
-            // Normalize the token amount from the source's decimals to the target decimals.
-            uint256 normalizedTokens;
-            if (context.decimals > decimals) {
-                normalizedTokens = tokensLoaned / (10 ** (context.decimals - decimals));
-            } else if (context.decimals < decimals) {
-                normalizedTokens = tokensLoaned * (10 ** (decimals - context.decimals));
-            } else {
-                normalizedTokens = tokensLoaned;
-            }
-
-            // If the currency matches, add the normalized amount directly.
-            if (context.currency == currency) {
-                borrowedAmount += normalizedTokens;
-            } else {
-                // Otherwise, convert via the price feed. `JBPrices` itself rejects a zero price, but the explicit
-                // local check keeps the fail-closed behavior whenever a source returns 0 directly.
-                uint256 pricePerUnit = PRICES.pricePerUnitOf({
-                    projectId: revnetId, pricingCurrency: context.currency, unitCurrency: currency, decimals: decimals
-                });
-
-                // A zero denominator would either panic below or, if skipped, hide outstanding debt. Revert instead
-                // so misconfigured cross-currency sources cannot make borrowers appear safer than they are.
-                if (pricePerUnit == 0) {
-                    revert REVLoans_ZeroPrice({
-                        revnetId: revnetId, pricingCurrency: context.currency, unitCurrency: currency
-                    });
-                }
-
-                borrowedAmount += mulDiv({x: normalizedTokens, y: 10 ** decimals, denominator: pricePerUnit});
-            }
+            borrowedAmount += _borrowedValueOf({
+                revnetId: revnetId,
+                sourceToken: sourceToken,
+                tokensLoaned: tokensLoaned,
+                decimals: decimals,
+                currency: currency,
+                multiTerminal: multiTerminal,
+                prices: PRICES
+            });
         }
     }
 
@@ -1450,6 +1574,9 @@ contract REVLoans is ERC721, ERC2771Context, JBPermissioned, Ownable, IREVLoans 
     {
         // A loan needs to have collateral.
         if (collateralCount == 0) revert REVLoans_ZeroCollateralLoanIsInvalid({collateralCount: collateralCount});
+
+        // Prevent opening new loans on a retired loans contract once the revnet has upgraded to another implementation.
+        if (_isRetiredFor(revnetId)) revert REVLoans_NotActiveLoans({revnetId: revnetId, loans: address(this)});
 
         // Cache the current ruleset and active multi terminal once.
         JBRuleset memory currentRuleset = _currentRulesetOf(revnetId);

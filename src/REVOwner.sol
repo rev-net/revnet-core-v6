@@ -72,6 +72,10 @@ contract REVOwner is
     /// @notice Thrown when an operation requires the canonical deployer (and its cached core references) to be bound.
     error REVOwner_DeployerNotSet();
 
+    /// @notice Thrown when a destination terminal already has an accounting context for a token whose decimals or
+    /// currency disagree with the outgoing terminal's context.
+    error REVOwner_IncompatibleAccountingContext(uint256 revnetId, address token, IJBTerminal terminal);
+
     /// @notice Thrown when attempting to switch a revnet to a loans contract that is not on the allowlist.
     error REVOwner_LoansNotAllowed(IREVLoans loans);
 
@@ -95,6 +99,10 @@ contract REVOwner is
 
     /// @notice Thrown when attempting to migrate a revnet to a terminal that is not on the allowlist.
     error REVOwner_TerminalNotAllowed(IJBTerminal terminal);
+
+    /// @notice Thrown when attempting to sweep a terminal that is not recorded as a retired prior terminal of the
+    /// revnet.
+    error REVOwner_TerminalNotPrior(uint256 revnetId, IJBTerminal terminal);
 
     /// @notice Thrown when attempting to migrate a revnet to its current multi terminal.
     error REVOwner_TerminalUnchanged(uint256 revnetId, IJBTerminal terminal);
@@ -201,6 +209,11 @@ contract REVOwner is
     /// @custom:param revnetId The ID of the revnet to look up.
     mapping(uint256 revnetId => uint256[] permissionIds) internal _extraOperatorPermissions;
 
+    /// @notice Whether a terminal is currently tracked as a retired prior terminal of a revnet.
+    /// @custom:param revnetId The ID of the revnet to look up.
+    /// @custom:param terminal The terminal to check.
+    mapping(uint256 revnetId => mapping(IJBTerminal terminal => bool)) internal _isPriorTerminalOf;
+
     /// @notice Per-revnet active canonical multi terminal override (falls back to `deployer.MULTI_TERMINAL()` when
     /// zero).
     /// @custom:param revnetId The ID of the revnet to look up.
@@ -209,6 +222,10 @@ contract REVOwner is
     /// @notice Retired loans contracts still holding active collateral for a revnet during wind-down.
     /// @custom:param revnetId The ID of the revnet to look up.
     mapping(uint256 revnetId => IREVLoans[] loans) internal _priorLoansOf;
+
+    /// @notice Retired multi terminals previously used by a revnet whose residual balances remain sweepable.
+    /// @custom:param revnetId The ID of the revnet to look up.
+    mapping(uint256 revnetId => IJBTerminal[] terminals) internal _priorTerminalsOf;
 
     /// @notice Explicit runtime assigned to a revnet by its operator (overrides cohort default).
     /// @custom:param revnetId The ID of the revnet to look up.
@@ -514,7 +531,11 @@ contract REVOwner is
 
     /// @notice Migrate a revnet's canonical multi terminal and its accepted token balances to an allowlisted terminal.
     /// @dev Only callable by the revnet's current operator. Preserves all other terminals (such as the router terminal
-    /// registry) while sweeping balances from the outgoing multi terminal to `toTerminal`.
+    /// registry) while sweeping balances from the outgoing multi terminal to `toTerminal`. Allowlisted destination
+    /// terminals should be configured as feeless in `JBFeelessAddresses` (or be standard `JBMultiTerminal` instances
+    /// whose migration path is feeless) so balance sweeps do not incur fees. The outgoing terminal is recorded in
+    /// `_priorTerminalsOf` so any delayed or residual funds (such as held fee refunds) remain permissionlessly
+    /// sweepable via `sweepPriorTerminalOf` even after the revnet ossifies.
     /// @param revnetId The ID of the revnet to migrate.
     /// @param toTerminal The allowlisted terminal to migrate to.
     function migrateTerminalOf(uint256 revnetId, IJBTerminal toTerminal) external override nonReentrant {
@@ -558,18 +579,25 @@ contract REVOwner is
             DIRECTORY.setTerminalsOf({projectId: revnetId, terminals: sweepTerminals});
         }
 
-        // Step B: Register any accounting context from `fromTerminal` not yet accepted by `toTerminal`.
+        // Step B: Register any accounting context from `fromTerminal` not yet accepted by `toTerminal`, and verify
+        // that any pre-existing context on `toTerminal` agrees on token, decimals, and currency.
         uint256 missingCount;
         bool[] memory isMissing = new bool[](contexts.length);
         for (uint256 i; i < contexts.length;) {
-            if (
-                toTerminal.accountingContextForTokenOf({projectId: revnetId, token: contexts[i].token}).token
-                    == address(0)
-            ) {
+            JBAccountingContext memory existing =
+                toTerminal.accountingContextForTokenOf({projectId: revnetId, token: contexts[i].token});
+            if (existing.token == address(0)) {
                 isMissing[i] = true;
                 unchecked {
                     ++missingCount;
                 }
+            } else if (
+                existing.token != contexts[i].token || existing.decimals != contexts[i].decimals
+                    || existing.currency != contexts[i].currency
+            ) {
+                revert REVOwner_IncompatibleAccountingContext({
+                    revnetId: revnetId, token: contexts[i].token, terminal: toTerminal
+                });
             }
             unchecked {
                 ++i;
@@ -600,8 +628,28 @@ contract REVOwner is
             }
         }
 
-        // Step D: Record `toTerminal` as the revnet's active canonical multi terminal.
+        // Step D: Record `toTerminal` as the revnet's active canonical multi terminal and track `fromTerminal` as a
+        // retired prior terminal so delayed or residual balances remain sweepable.
         _multiTerminalOf[revnetId] = toTerminal;
+        if (_isPriorTerminalOf[revnetId][toTerminal]) {
+            _isPriorTerminalOf[revnetId][toTerminal] = false;
+            IJBTerminal[] storage priorTerminals = _priorTerminalsOf[revnetId];
+            uint256 priorLen = priorTerminals.length;
+            for (uint256 i; i < priorLen;) {
+                if (priorTerminals[i] == toTerminal) {
+                    priorTerminals[i] = priorTerminals[priorLen - 1];
+                    priorTerminals.pop();
+                    break;
+                }
+                unchecked {
+                    ++i;
+                }
+            }
+        }
+        if (!_isPriorTerminalOf[revnetId][fromTerminal]) {
+            _isPriorTerminalOf[revnetId][fromTerminal] = true;
+            _priorTerminalsOf[revnetId].push(fromTerminal);
+        }
 
         // Step E: Remove `fromTerminal` from the directory while preserving `toTerminal` and all other terminals
         // with no duplicates.
@@ -638,7 +686,7 @@ contract REVOwner is
     }
 
     /// @notice Permissionlessly prune any retired prior loans contracts for `revnetId` whose collateral has wound
-    /// down to zero, revoking their per-revnet `USE_ALLOWANCE` grant.
+    /// down to zero, ending their on-demand mint permission and loan aggregation.
     /// @param revnetId The ID of the revnet to prune prior loans for.
     function prunePriorLoansOf(uint256 revnetId) external override nonReentrant {
         _prunePriorLoansOf({revnetId: revnetId, excludedLoans: IREVLoans(address(0)), caller: _msgSender()});
@@ -655,16 +703,18 @@ contract REVOwner is
 
         uint256 projectCount = PROJECTS.count();
 
-        _defaultRuntimeHistory.push(
-            REVDefaultRuntimeSegment({
-                minProjectIdExclusive: defaultRuntimeProjectIdThreshold,
-                maxProjectId: projectCount,
-                runtime: address(defaultRuntime) == address(0) ? runtime : defaultRuntime
-            })
-        );
+        if (projectCount > defaultRuntimeProjectIdThreshold) {
+            _defaultRuntimeHistory.push(
+                REVDefaultRuntimeSegment({
+                    minProjectIdExclusive: defaultRuntimeProjectIdThreshold,
+                    maxProjectId: projectCount,
+                    runtime: address(defaultRuntime) == address(0) ? runtime : defaultRuntime
+                })
+            );
+            defaultRuntimeProjectIdThreshold = projectCount;
+        }
 
         defaultRuntime = runtime;
-        defaultRuntimeProjectIdThreshold = projectCount;
         isRuntimeAllowed[runtime] = true;
 
         emit SetDefaultRuntime({runtime: runtime, caller: _msgSender()});
@@ -715,9 +765,11 @@ contract REVOwner is
     }
 
     /// @notice Upgrade a revnet's active loans contract to an allowlisted implementation.
-    /// @dev Only callable by the revnet's current operator. If the outgoing loans contract still has active
-    /// collateral, it is moved to `_priorLoansOf[revnetId]` for wind-down; otherwise its per-revnet `USE_ALLOWANCE`
-    /// permission is revoked immediately. Any wound-down prior loans contracts are pruned in the same transaction.
+    /// @dev Only callable by the revnet's current operator. Always revokes the outgoing loans contract's per-revnet
+    /// `USE_ALLOWANCE` permission immediately so no new borrows can draw from the treasury through a retired
+    /// implementation. If the outgoing loans contract still holds active collateral, it is moved to
+    /// `_priorLoansOf[revnetId]` so borrowers can still repay and re-mint collateral via `hasMintPermissionFor` until
+    /// it winds down. Any wound-down prior loans contracts are pruned in the same transaction.
     /// @param revnetId The ID of the revnet.
     /// @param newLoans The allowlisted loans contract to activate.
     function setLoansFor(uint256 revnetId, IREVLoans newLoans) external override nonReentrant {
@@ -733,17 +785,19 @@ contract REVOwner is
         // Remove `newLoans` from prior loans (if switching back) and prune any fully wound-down prior contracts.
         _prunePriorLoansOf({revnetId: revnetId, excludedLoans: newLoans, caller: sender});
 
-        // Either retain `currentLoans` in prior loans while it still holds collateral, or revoke it immediately.
+        // Always revoke `USE_ALLOWANCE` from `currentLoans` immediately so a retired loans contract can no longer draw
+        // treasury funds for new loans. Retain it in `_priorLoansOf` while it still holds collateral so existing
+        // borrowers can repay and re-mint collateral via `hasMintPermissionFor`.
         if (address(currentLoans) != address(0)) {
+            _setPermissionsFor({
+                account: address(this),
+                operator: address(currentLoans),
+                revnetId: revnetId,
+                permissionIds: new uint8[](0)
+            });
+
             if (address(currentLoans).code.length != 0 && currentLoans.totalCollateralOf(revnetId) != 0) {
                 _priorLoansOf[revnetId].push(currentLoans);
-            } else {
-                _setPermissionsFor({
-                    account: address(this),
-                    operator: address(currentLoans),
-                    revnetId: revnetId,
-                    permissionIds: new uint8[](0)
-                });
             }
         }
 
@@ -793,6 +847,46 @@ contract REVOwner is
         _runtimeOf[revnetId] = runtime;
 
         emit SetRuntime({revnetId: revnetId, runtime: runtime, caller: sender});
+    }
+
+    /// @notice Permissionlessly sweep any residual balance of `token` from a retired prior terminal of `revnetId` to
+    /// its active canonical multi terminal.
+    /// @dev Remains callable even after a revnet ossifies (`operator == address(0)`) so delayed held-fee returns or
+    /// stray payments landing on a retired terminal can always be recovered into the active treasury.
+    /// @param revnetId The ID of the revnet.
+    /// @param priorTerminal The retired terminal to sweep from.
+    /// @param token The token whose balance should be swept.
+    /// @return balance The amount of tokens swept to the active multi terminal.
+    function sweepPriorTerminalOf(
+        uint256 revnetId,
+        IJBTerminal priorTerminal,
+        address token
+    )
+        external
+        override
+        nonReentrant
+        returns (uint256 balance)
+    {
+        if (!_isPriorTerminalOf[revnetId][priorTerminal]) {
+            revert REVOwner_TerminalNotPrior({revnetId: revnetId, terminal: priorTerminal});
+        }
+
+        IJBTerminal activeTerminal = multiTerminalOf(revnetId);
+        if (address(activeTerminal) == address(0)) revert REVOwner_DeployerNotSet();
+        if (priorTerminal == activeTerminal) {
+            revert REVOwner_TerminalUnchanged({revnetId: revnetId, terminal: priorTerminal});
+        }
+
+        balance = priorTerminal.migrateBalanceOf({projectId: revnetId, token: token, to: activeTerminal});
+
+        emit SweepPriorTerminal({
+            revnetId: revnetId,
+            priorTerminal: priorTerminal,
+            toTerminal: activeTerminal,
+            token: token,
+            balance: balance,
+            caller: _msgSender()
+        });
     }
 
     //*********************************************************************//
@@ -921,6 +1015,14 @@ contract REVOwner is
         return _priorLoansOf[revnetId];
     }
 
+    /// @notice Returns the retired multi terminals previously used by a revnet whose residual balances remain
+    /// sweepable via `sweepPriorTerminalOf`.
+    /// @param revnetId The ID of the revnet.
+    /// @return The array of prior terminals.
+    function priorTerminalsOf(uint256 revnetId) external view override returns (IJBTerminal[] memory) {
+        return _priorTerminalsOf[revnetId];
+    }
+
     /// @notice Returns the resolved runtime for a revnet: explicit pin if set, otherwise the cohort default.
     /// @param revnetId The ID of the revnet.
     /// @return runtime The resolved runtime, or address(0) if none applies.
@@ -980,10 +1082,12 @@ contract REVOwner is
     // ---------------------- internal transactions ---------------------- //
     //*********************************************************************//
 
-    /// @notice Remove `excludedLoans` (if present, without revoking) and prune any zero-collateral prior loans
-    /// contracts for `revnetId`, revoking their per-revnet `USE_ALLOWANCE` grant.
+    /// @notice Remove `excludedLoans` (if present) and prune any zero-collateral prior loans contracts for `revnetId`,
+    /// ending their on-demand mint permission and loan aggregation.
+    /// @dev Retired loan contracts already have their per-revnet `USE_ALLOWANCE` grant revoked immediately in
+    /// `setLoansFor`.
     /// @param revnetId The ID of the revnet.
-    /// @param excludedLoans An optional loans contract being reactivated (removed from prior list without revocation).
+    /// @param excludedLoans An optional loans contract being reactivated (removed from prior list).
     /// @param caller The caller attributed in emitted `PrunePriorLoans` events.
     function _prunePriorLoansOf(uint256 revnetId, IREVLoans excludedLoans, address caller) internal {
         IREVLoans[] storage priorLoans = _priorLoansOf[revnetId];
@@ -998,12 +1102,6 @@ contract REVOwner is
             if (address(priorLoan).code.length == 0 || priorLoan.totalCollateralOf(revnetId) == 0) {
                 priorLoans[i] = priorLoans[priorLoans.length - 1];
                 priorLoans.pop();
-                _setPermissionsFor({
-                    account: address(this),
-                    operator: address(priorLoan),
-                    revnetId: revnetId,
-                    permissionIds: new uint8[](0)
-                });
                 emit PrunePriorLoans({revnetId: revnetId, loans: priorLoan, caller: caller});
                 continue;
             }

@@ -131,6 +131,22 @@ interface IREVOwner {
     /// @param caller The operator that set the runtime.
     event SetRuntime(uint256 indexed revnetId, IREVRuntime indexed runtime, address caller);
 
+    /// @notice Emitted when residual funds on a retired terminal are swept to the revnet's active multi terminal.
+    /// @param revnetId The ID of the revnet.
+    /// @param priorTerminal The retired terminal whose balance was swept.
+    /// @param toTerminal The active multi terminal that received the balance.
+    /// @param token The token whose balance was swept.
+    /// @param balance The amount of tokens swept.
+    /// @param caller The address that triggered the sweep.
+    event SweepPriorTerminal(
+        uint256 indexed revnetId,
+        IJBTerminal indexed priorTerminal,
+        IJBTerminal indexed toTerminal,
+        address token,
+        uint256 balance,
+        address caller
+    );
+
     /// @notice The buyback hook used as a data hook to route payments through buyback pools.
     /// @return The buyback hook registry instance.
     function BUYBACK_HOOK() external view returns (IJBBuybackHookRegistry);
@@ -242,6 +258,12 @@ interface IREVOwner {
     /// @return The array of prior loans contracts.
     function priorLoansOf(uint256 revnetId) external view returns (IREVLoans[] memory);
 
+    /// @notice Returns the retired multi terminals previously used by a revnet whose residual balances can still be
+    /// swept to the active multi terminal.
+    /// @param revnetId The ID of the revnet.
+    /// @return The array of prior terminals.
+    function priorTerminalsOf(uint256 revnetId) external view returns (IJBTerminal[] memory);
+
     /// @notice Returns the resolved runtime for a revnet: explicit pin if set, otherwise the cohort default.
     /// @param revnetId The ID of the revnet.
     /// @return The resolved runtime, or address(0) if none applies.
@@ -315,7 +337,7 @@ interface IREVOwner {
     function migrateTerminalOf(uint256 revnetId, IJBTerminal toTerminal) external;
 
     /// @notice Permissionlessly remove any prior loans contracts for `revnetId` whose collateral has wound down to
-    /// zero and revoke their per-revnet `USE_ALLOWANCE` grant.
+    /// zero, ending their on-demand mint permission and loan aggregation.
     /// @param revnetId The ID of the revnet to prune prior loans for.
     function prunePriorLoansOf(uint256 revnetId) external;
 
@@ -344,4 +366,18 @@ interface IREVOwner {
     /// @param revnetId The ID of the revnet.
     /// @param runtime The allowlisted runtime to assign.
     function setRuntimeFor(uint256 revnetId, IREVRuntime runtime) external;
+
+    /// @notice Permissionlessly sweep any residual balance of `token` from a retired prior terminal of `revnetId` to
+    /// its active canonical multi terminal.
+    /// @param revnetId The ID of the revnet.
+    /// @param priorTerminal The retired terminal to sweep from.
+    /// @param token The token whose balance should be swept.
+    /// @return balance The amount of tokens swept.
+    function sweepPriorTerminalOf(
+        uint256 revnetId,
+        IJBTerminal priorTerminal,
+        address token
+    )
+        external
+        returns (uint256 balance);
 }

@@ -459,7 +459,7 @@ contract DeployScript is Script, Sphinx {
             arguments: abi.encode(IREVOwner(address(revOwner)), trustedForwarder)
         });
         REVRuntime revRuntime = _runtimeIsDeployed
-            ? REVRuntime(_runtimeAddr)
+            ? REVRuntime(payable(_runtimeAddr))
             : new REVRuntime{salt: _REVRUNTIME_SALT}({
                 owner: IREVOwner(address(revOwner)), trustedForwarder: trustedForwarder
             });

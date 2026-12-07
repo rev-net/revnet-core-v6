@@ -791,4 +791,8 @@ contract REVRuntime is
             }
         }
     }
+
+    /// @notice Accepts native tokens refunded during fee payments (for example, partial-fill refunds from
+    /// `JBRouterTerminal`).
+    receive() external payable {}
 }
