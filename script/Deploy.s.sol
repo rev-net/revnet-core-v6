@@ -29,7 +29,10 @@ import {JBSplit} from "@bananapus/core-v6/src/structs/JBSplit.sol";
 
 import {REVDeployer} from "./../src/REVDeployer.sol";
 import {REVOwner} from "./../src/REVOwner.sol";
+import {REVRuntime} from "./../src/REVRuntime.sol";
 import {IREVDeployer} from "./../src/interfaces/IREVDeployer.sol";
+import {IREVOwner} from "./../src/interfaces/IREVOwner.sol";
+import {IREVRuntime} from "./../src/interfaces/IREVRuntime.sol";
 import {REVAutoIssuance} from "../src/structs/REVAutoIssuance.sol";
 import {REVConfig} from "../src/structs/REVConfig.sol";
 import {REVDescription} from "../src/structs/REVDescription.sol";
@@ -79,6 +82,7 @@ contract DeployScript is Script, Sphinx {
     bytes32 private constant _DEPLOYER_SALT = "_REV_DEPLOYER_SALT_V6_";
     bytes32 private constant _REVLOANS_SALT = "_REV_LOANS_SALT_V6_";
     bytes32 private constant _REVOWNER_SALT = "_REV_OWNER_SALT_V6_";
+    bytes32 private constant _REVRUNTIME_SALT = "_REV_RUNTIME_SALT_V6_";
     address private loansOwner;
     address private operator;
     address private trustedForwarder;
@@ -371,7 +375,9 @@ contract DeployScript is Script, Sphinx {
                             suckers.registry,
                             REVLoans(payable(_candidateRevloansAddr)),
                             trustedForwarder,
-                            msg.sender
+                            msg.sender,
+                            loansOwner,
+                            IREVRuntime(address(0))
                         )
                     });
 
@@ -431,7 +437,7 @@ contract DeployScript is Script, Sphinx {
                 trustedForwarder: trustedForwarder
             });
 
-        // Deploy REVOwner — the runtime data hook that handles pay and cash out callbacks.
+        // Deploy REVOwner — the immutable project-NFT owner and stable data-hook shell.
         REVOwner revOwner = _revOwnerExists
             ? REVOwner(_existingOwnerAddr)
             : new REVOwner{salt: _REVOWNER_SALT}({
@@ -441,7 +447,21 @@ contract DeployScript is Script, Sphinx {
                 suckerRegistry: suckers.registry,
                 loans: revloans,
                 trustedForwarder: trustedForwarder,
-                deployerAddress: msg.sender
+                deployerAddress: msg.sender,
+                initialOwner: loansOwner,
+                initialDefaultRuntime: IREVRuntime(address(0))
+            });
+
+        // Deploy REVRuntime — the default execution-layer runtime hook behind REVOwner.
+        (address _runtimeAddr, bool _runtimeIsDeployed) = _isDeployed({
+            salt: _REVRUNTIME_SALT,
+            creationCode: type(REVRuntime).creationCode,
+            arguments: abi.encode(IREVOwner(address(revOwner)), trustedForwarder)
+        });
+        REVRuntime revRuntime = _runtimeIsDeployed
+            ? REVRuntime(payable(_runtimeAddr))
+            : new REVRuntime{salt: _REVRUNTIME_SALT}({
+                owner: IREVOwner(address(revOwner)), trustedForwarder: trustedForwarder
             });
 
         // Deploy REVDeployer with the REVLoans, buyback hook, and REVOwner addresses.
@@ -484,6 +504,9 @@ contract DeployScript is Script, Sphinx {
             });
         if (address(revOwner.deployer()) == address(0)) {
             revOwner.setDeployer(IREVDeployer(address(_basicDeployer)));
+        }
+        if (address(revOwner.defaultRuntime()) == address(0)) {
+            revOwner.setDefaultRuntime(IREVRuntime(address(revRuntime)));
         }
 
         // Only configure the fee project if it doesn't already have a controller.
