@@ -685,6 +685,41 @@ contract REVOwner is
         emit MigrateTerminal({revnetId: revnetId, fromTerminal: fromTerminal, toTerminal: toTerminal, caller: sender});
     }
 
+    /// @notice Required to receive the JBProjects NFT for each revnet that this contract owns.
+    /// @dev Only accepts NFTs from the canonical `JBProjects` contract. When the canonical deployer transfers a newly
+    /// created revnet NFT here, grants it project-scoped `DEPLOY_SUCKERS` so sucker deployment never relies on a
+    /// wildcard `projectId == 0` grant.
+    /// @param operator The address which initiated the transfer.
+    /// @param from The address which previously owned the token.
+    /// @param tokenId The ID of the project NFT being transferred.
+    /// @return The ERC-721 receiver selector.
+    function onERC721Received(
+        address operator,
+        address from,
+        uint256 tokenId,
+        bytes calldata
+    )
+        external
+        override
+        returns (bytes4)
+    {
+        if (msg.sender != address(PROJECTS)) revert();
+
+        address activeDeployer = address(deployer);
+        if (operator == activeDeployer && from == activeDeployer) {
+            uint8[] memory deployerPermissionIds = new uint8[](1);
+            deployerPermissionIds[0] = JBPermissionIds.DEPLOY_SUCKERS;
+            _setPermissionsFor({
+                account: address(this),
+                operator: activeDeployer,
+                revnetId: tokenId,
+                permissionIds: deployerPermissionIds
+            });
+        }
+
+        return IERC721Receiver.onERC721Received.selector;
+    }
+
     /// @notice Permissionlessly prune any retired prior loans contracts for `revnetId` whose collateral has wound
     /// down to zero, ending their on-demand mint permission and loan aggregation.
     /// @param revnetId The ID of the revnet to prune prior loans for.
@@ -749,16 +784,16 @@ contract REVOwner is
         }
 
         // Grant wildcard permissions for singleton protocol helpers (`USE_ALLOWANCE` for loans is granted per-revnet
-        // in `initializeRevnet` and rotated per-revnet in `setLoansFor`).
+        // in `initializeRevnet` and rotated per-revnet in `setLoansFor`; `DEPLOY_SUCKERS` for the deployer is granted
+        // per-revnet in `onERC721Received`).
         uint8[] memory buybackPermissionIds = new uint8[](1);
         buybackPermissionIds[0] = JBPermissionIds.SET_BUYBACK_POOL;
         _setPermissionsFor({
             account: address(this), operator: address(BUYBACK_HOOK), revnetId: 0, permissionIds: buybackPermissionIds
         });
 
-        uint8[] memory deployerPermissionIds = new uint8[](2);
-        deployerPermissionIds[0] = JBPermissionIds.DEPLOY_SUCKERS;
-        deployerPermissionIds[1] = JBPermissionIds.MAP_SUCKER_TOKEN;
+        uint8[] memory deployerPermissionIds = new uint8[](1);
+        deployerPermissionIds[0] = JBPermissionIds.MAP_SUCKER_TOKEN;
         _setPermissionsFor({
             account: address(this), operator: address(newDeployer), revnetId: 0, permissionIds: deployerPermissionIds
         });
@@ -986,13 +1021,6 @@ contract REVOwner is
         return
             _requireResolvedRuntimeOf(revnetId)
                 .hasMintPermissionFor({projectId: revnetId, ruleset: ruleset, addr: addr});
-    }
-
-    /// @notice Required to receive the JBProjects NFT for each revnet that this contract owns.
-    /// @dev Only accepts NFTs from the canonical `JBProjects` contract.
-    function onERC721Received(address, address, uint256, bytes calldata) external view override returns (bytes4) {
-        if (msg.sender != address(PROJECTS)) revert();
-        return IERC721Receiver.onERC721Received.selector;
     }
 
     /// @notice Forward peer-chain adjusted accounts queries to the revnet's resolved `REVRuntime`.
